@@ -58,7 +58,6 @@ def _sampler_signature(sampler: NegativePhaseSampler) -> dict[str, Any]:
         "task_mode",
         "fill_device_capacity",
         "maximum_submission_factor",
-        "maximum_remote_tasks",
         "maximum_quantization_resamples",
         "canonicalize_gauge",
         "task_prefix",
