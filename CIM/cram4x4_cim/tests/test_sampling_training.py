@@ -1,0 +1,257 @@
+import unittest
+from unittest.mock import patch
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+from cram4x4_cim.energy import CRAM4x4, CategoricalEnergy, sufficient_statistics
+from cram4x4_cim.kaiwu_backend import (
+    FakeCIMBackend,
+    KaiwuBackend,
+    KaiwuCredentialsError,
+    KaiwuPerturbAndMapSampler,
+    normalize_spin_result,
+    pack_blocks,
+    select_blockwise_map,
+)
+from cram4x4_cim.inference import solve_conditionally
+from cram4x4_cim.sampling import ExactCategoricalSampler, SampleBatch
+from cram4x4_cim.sudoku import enumerate_solutions
+from cram4x4_cim.training import MLTrainingConfig, fit_maximum_likelihood
+
+
+class FixedNegativeSampler:
+    def sample(self, energy, n_samples, temperature, rng, *, step=0):
+        del energy, temperature, rng, step
+        return SampleBatch(np.zeros((n_samples, 16), dtype=np.int64), {"sampler": "fixed"})
+
+
+class RandomNegativeSampler:
+    def sample(self, energy, n_samples, temperature, rng, *, step=0):
+        del temperature, step
+        states = rng.integers(
+            0,
+            energy.n_values,
+            size=(n_samples, energy.n_variables),
+            dtype=np.int64,
+        )
+        return SampleBatch(states, {"sampler": "random"})
+
+
+class SamplingAndTrainingTests(unittest.TestCase):
+    def test_exact_sampler_toy_distribution_and_nll_gradient_sign(self):
+        pairs = np.array([[0, 1]], dtype=np.int64)
+        pair = np.array([[[0.2, -0.3], [0.5, 0.1]]], dtype=np.float64)
+        unary = np.array([[0.1, -0.2], [0.0, 0.4]], dtype=np.float64)
+        energy = CategoricalEnergy(pair, unary, pairs)
+        exact = ExactCategoricalSampler(maximum_states=16)
+        states, probabilities = exact.distribution(energy, 1.0)
+        self.assertAlmostEqual(float(probabilities.sum()), 1.0)
+
+        positive = np.array([[0, 0]], dtype=np.int64)
+        pos_pair, _ = sufficient_statistics(positive, pairs, n_values=2)
+        model_pair = np.zeros_like(pos_pair)
+        for state, probability in zip(states, probabilities):
+            model_pair[0, state[0], state[1]] += probability
+        analytic = pos_pair[0, 0, 0] - model_pair[0, 0, 0]
+
+        epsilon = 1e-6
+        def nll(value):
+            changed = pair.copy()
+            changed[0, 0, 0] = value
+            candidate = CategoricalEnergy(changed, unary, pairs)
+            all_energy = np.asarray(candidate.evaluate(states))
+            return float(candidate.evaluate(positive[0]) + np.log(np.exp(-all_energy).sum()))
+
+        finite = (nll(pair[0, 0, 0] + epsilon) - nll(pair[0, 0, 0] - epsilon)) / (2 * epsilon)
+        self.assertAlmostEqual(finite, analytic, places=6)
+
+    def test_one_training_step_uses_positive_minus_negative_nll_gradient(self):
+        model = CRAM4x4()
+        result = fit_maximum_likelihood(
+            model,
+            enumerate_solutions(),
+            FixedNegativeSampler(),
+            MLTrainingConfig(steps=1, negative_samples=16, learning_rate=0.05, l2=0.0),
+        )
+        self.assertEqual(len(result.history), 1)
+        self.assertGreater(float(model.K[0, 0, 0].detach()), 0.0)
+        self.assertEqual(result.history[0]["negative_sudoku_valid_rate"], 0.0)
+
+    def test_pack_normalize_and_blockwise_selection(self):
+        block_a = np.array([[0, 1], [1, 0]], dtype=np.int16)
+        block_b = np.array([[0, -1], [-1, 0]], dtype=np.int16)
+        packed, slices = pack_blocks([block_a, block_b], max_spins=10)
+        self.assertEqual(packed.shape, (4, 4))
+        raw = np.array([[1, 1, 1, 1], [1, -1, 1, -1]], dtype=np.int8)
+        selected = select_blockwise_map(raw, [block_a, block_b], slices)
+        self.assertEqual(selected.shape, (2, 2))
+        np.testing.assert_array_equal(selected[0], raw[0, :2])
+        np.testing.assert_array_equal(selected[1], raw[1, 2:])
+        self.assertEqual(normalize_spin_result(np.ones((11, 4)), 4).shape, (11, 4))
+
+    def test_kaiwu_backend_is_lazy_and_missing_credentials_are_clear(self):
+        backend = KaiwuBackend()
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(KaiwuCredentialsError):
+                backend._connect()
+
+    def test_65_spin_blocks_pack_eight_per_550_spin_task(self):
+        block = np.zeros((65, 65), dtype=np.int16)
+        block[0, 1] = block[1, 0] = 1
+        packed, slices = pack_blocks([block.copy() for _ in range(8)], max_spins=550)
+        self.assertEqual(packed.shape, (520, 520))
+        self.assertEqual(len(slices), 8)
+        with self.assertRaises(ValueError):
+            pack_blocks([block.copy() for _ in range(9)], max_spins=550)
+
+    def test_kaiwu_perturb_sampler_rejects_only_onehot_invalid(self):
+        def callback(request):
+            blocks = request.matrix.shape[0] // 65
+            categorical_zero = np.tile(np.array([1, -1, -1, -1], dtype=np.int8), 16)
+            raw_block = np.concatenate((categorical_zero, np.array([1], dtype=np.int8)))
+            row = np.tile(raw_block, blocks)
+            return np.tile(row, (11, 1))
+
+        backend = FakeCIMBackend(callback)
+        sampler = KaiwuPerturbAndMapSampler(
+            backend,
+            matrix_scale=16.0,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+        )
+        batch = sampler.sample(
+            CRAM4x4().to_categorical(),
+            9,
+            1.0,
+            np.random.default_rng(5),
+        )
+        self.assertEqual(batch.states.shape, (9, 16))
+        np.testing.assert_array_equal(batch.states, np.zeros((9, 16), dtype=np.int64))
+        self.assertEqual(batch.diagnostics["onehot_valid_rate"], 1.0)
+        self.assertEqual(batch.diagnostics["sudoku_valid_rate"], 0.0)
+        self.assertEqual(len(backend.requests), 2)
+
+    def test_remote_task_budget_is_cumulative(self):
+        def callback(request):
+            blocks = request.matrix.shape[0] // 65
+            logical = np.tile(np.array([1, -1, -1, -1], dtype=np.int8), 16)
+            block = np.concatenate((logical, np.array([1], dtype=np.int8)))
+            return np.tile(np.tile(block, blocks), (10, 1))
+
+        sampler = KaiwuPerturbAndMapSampler(
+            FakeCIMBackend(callback),
+            matrix_scale=16.0,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+            maximum_remote_tasks=1,
+        )
+        with self.assertRaisesRegex(RuntimeError, "task budget"):
+            sampler.sample(
+                CRAM4x4().to_categorical(),
+                9,
+                1.0,
+                np.random.default_rng(1),
+            )
+
+    def test_fully_clued_board_needs_no_sampler_call(self):
+        class FailingSampler:
+            def sample(self, *args, **kwargs):
+                raise AssertionError("sampler should not run for a complete board")
+
+        board = enumerate_solutions()[0]
+        result = solve_conditionally(
+            CRAM4x4().to_categorical(),
+            board,
+            FailingSampler(),
+            n_samples=4,
+            temperature=1.0,
+        )
+        self.assertTrue(result.valid)
+        np.testing.assert_array_equal(result.board, board)
+        with self.assertRaises(ValueError):
+            solve_conditionally(
+                CRAM4x4().to_categorical(),
+                board,
+                FailingSampler(),
+                n_samples=0,
+                temperature=1.0,
+            )
+        contradictory = np.full(16, -1, dtype=np.int64)
+        contradictory[0] = contradictory[1] = 0
+        with self.assertRaisesRegex(ValueError, "violate"):
+            solve_conditionally(
+                CRAM4x4().to_categorical(),
+                contradictory,
+                FailingSampler(),
+                n_samples=4,
+                temperature=1.0,
+            )
+
+    def test_training_rejects_nonfinite_hyperparameters(self):
+        with self.assertRaises(ValueError):
+            fit_maximum_likelihood(
+                CRAM4x4(),
+                enumerate_solutions(),
+                FixedNegativeSampler(),
+                MLTrainingConfig(steps=1, negative_samples=4, l2=float("nan")),
+            )
+
+    def test_step_checkpoint_can_resume_optimizer_and_rng(self):
+        positives = enumerate_solutions()
+        config_one = MLTrainingConfig(
+            steps=1,
+            negative_samples=8,
+            learning_rate=0.01,
+            l2=0.0,
+            seed=4,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            first = CRAM4x4()
+            result_one = fit_maximum_likelihood(
+                first,
+                positives,
+                RandomNegativeSampler(),
+                config_one,
+                checkpoint_dir=directory,
+            )
+            latest = Path(directory) / "latest.pt"
+            self.assertTrue(latest.exists())
+            second = CRAM4x4()
+            result_two = fit_maximum_likelihood(
+                second,
+                positives,
+                RandomNegativeSampler(),
+                MLTrainingConfig(
+                    steps=2,
+                    negative_samples=8,
+                    learning_rate=0.01,
+                    l2=0.0,
+                    seed=4,
+                ),
+                checkpoint_dir=directory,
+                resume_checkpoint=latest,
+            )
+            continuous = CRAM4x4()
+            continuous_result = fit_maximum_likelihood(
+                continuous,
+                positives,
+                RandomNegativeSampler(),
+                MLTrainingConfig(
+                    steps=2,
+                    negative_samples=8,
+                    learning_rate=0.01,
+                    l2=0.0,
+                    seed=4,
+                ),
+            )
+        self.assertEqual(len(result_one.history), 1)
+        self.assertEqual(len(result_two.history), 2)
+        self.assertEqual(result_two.history, continuous_result.history)
+        np.testing.assert_allclose(second.K.detach().numpy(), continuous.K.detach().numpy())
+        np.testing.assert_allclose(second.B.detach().numpy(), continuous.B.detach().numpy())
+
+
+if __name__ == "__main__":
+    unittest.main()

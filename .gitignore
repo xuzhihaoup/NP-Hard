@@ -1,0 +1,42 @@
+.venv/
+.venv*/
+.env
+.env.*
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local editor / agent state and credentials
+.vscode/
+.agents/
+.aws/
+.codex/
+
+# Datasets and downloaded upstream material
+runs/
+data/
+upstream/
+
+# Training runs, checkpoints, remote-task caches, and generated artifacts
+outputs/
+**/outputs/
+kaiwu_checkpoints/
+**/kaiwu_checkpoints/
+checkpoints/
+**/checkpoints/
+artifacts/
+**/artifacts/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Generated documents and build products
+*.pdf
+build/
+dist/
+*.gif
+*.png
+*.zip
+

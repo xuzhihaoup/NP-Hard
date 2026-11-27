@@ -1,0 +1,26 @@
+[project]
+name = "cram4x4-cim"
+version = "0.1.0"
+description = "4x4 categorical CRAM with software and Kaiwu CIM negative-phase samplers"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.1",
+]
+
+[project.optional-dependencies]
+kaiwu = ["kaiwu==1.4.1"]
+
+[project.scripts]
+cram4x4-cim = "cram4x4_cim.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
