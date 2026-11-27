@@ -53,6 +53,10 @@ def _sampler_signature(sampler: NegativePhaseSampler) -> dict[str, Any]:
         "unary_scale",
         "pairwise_scale",
         "inner_sample_number",
+        "max_physical_spins",
+        "requested_device_profile",
+        "task_mode",
+        "fill_device_capacity",
         "maximum_submission_factor",
         "maximum_remote_tasks",
         "maximum_quantization_resamples",
@@ -63,7 +67,60 @@ def _sampler_signature(sampler: NegativePhaseSampler) -> dict[str, Any]:
     for name in fields:
         if hasattr(sampler, name):
             signature[name] = getattr(sampler, name)
+    backend = getattr(sampler, "backend", None)
+    if backend is not None:
+        signature["backend_type"] = type(backend).__qualname__
+        if hasattr(backend, "project_no"):
+            signature["project_no"] = getattr(backend, "project_no")
     return signature
+
+
+def _require_negative_evidence(
+    diagnostics: dict[str, Any], required_evidence: str
+) -> None:
+    """Fail before an optimizer update if a negative batch lacks its attestation."""
+
+    if diagnostics.get("evidence") != required_evidence:
+        raise RuntimeError(
+            "negative-phase evidence mismatch: expected "
+            f"{required_evidence!r}, got {diagnostics.get('evidence')!r}"
+        )
+    if required_evidence == "real-cim":
+        if diagnostics.get("hardware_generated") is not True:
+            raise RuntimeError("real-cim negative batch is not marked hardware-generated")
+        if int(diagnostics.get("tasks", 0)) < 1:
+            raise RuntimeError("real-cim negative batch records no remote task")
+        task_names = diagnostics.get("task_names")
+        matrix_hashes = diagnostics.get("packed_matrix_sha256")
+        result_hashes = diagnostics.get("raw_result_sha256")
+        if not isinstance(task_names, list) or not task_names:
+            raise RuntimeError("real-cim negative batch has no task-name journal")
+        if not isinstance(matrix_hashes, list) or len(matrix_hashes) != len(task_names):
+            raise RuntimeError("real-cim task names and matrix hashes are not aligned")
+        if not isinstance(result_hashes, list) or len(result_hashes) != len(task_names):
+            raise RuntimeError("real-cim task names and result hashes are not aligned")
+        task_records = diagnostics.get("backend_task_records")
+        if not isinstance(task_records, list) or len(task_records) != len(task_names):
+            raise RuntimeError("real-cim batch lacks one Kaiwu SDK record per task")
+        for task_name, matrix_hash, result_hash, record in zip(
+            task_names, matrix_hashes, result_hashes, task_records
+        ):
+            if not isinstance(record, dict):
+                raise RuntimeError("real-cim task record is not a mapping")
+            if record.get("source") != "kaiwu.cim.CIMOptimizer.solve":
+                raise RuntimeError("negative state did not come from the Kaiwu SDK solver")
+            if record.get("task_name") != task_name:
+                raise RuntimeError("Kaiwu SDK task record name mismatch")
+            if record.get("matrix_sha256") != matrix_hash:
+                raise RuntimeError("Kaiwu SDK task record matrix hash mismatch")
+            if record.get("result_sha256") != result_hash:
+                raise RuntimeError("Kaiwu SDK task record result hash mismatch")
+            if int(record.get("submitted_spins", 0)) < 2:
+                raise RuntimeError("Kaiwu SDK task record has an invalid matrix size")
+        if int(diagnostics.get("post_cim_gibbs_sweeps", -1)) != 0:
+            raise RuntimeError("post-CIM Gibbs correction is forbidden")
+        if int(diagnostics.get("post_cim_local_moves", -1)) != 0:
+            raise RuntimeError("post-CIM local search is forbidden")
 
 
 def fit_maximum_likelihood(
@@ -74,6 +131,8 @@ def fit_maximum_likelihood(
     *,
     checkpoint_dir: str | Path | None = None,
     resume_checkpoint: str | Path | None = None,
+    required_negative_evidence: str | None = None,
+    run_metadata: dict[str, Any] | None = None,
 ) -> MLTrainingResult:
     """Minimize NLL using grad=(positive moments-negative moments)/T.
 
@@ -104,6 +163,9 @@ def fit_maximum_likelihood(
         raise ValueError(
             "temperature, learning rate, and clip limits must be positive; L2 must be nonnegative"
         )
+    metadata = {} if run_metadata is None else dict(run_metadata)
+    # Fail early if metadata contains values that cannot be written to JSON reports.
+    json.dumps(metadata, ensure_ascii=False, allow_nan=False)
     positives = np.asarray(positive_samples, dtype=np.int64)
     if positives.ndim != 2 or positives.shape[1] != N_CELLS or np.any(
         (positives < 0) | (positives >= N_VALUES)
@@ -124,6 +186,10 @@ def fit_maximum_likelihood(
                 raise ValueError(f"resume config mismatch for {key!r}")
         if payload.get("sampler_signature") != _sampler_signature(negative_sampler):
             raise ValueError("resume sampler type or configuration does not match")
+        if payload.get("required_negative_evidence") != required_negative_evidence:
+            raise ValueError("resume negative-evidence requirement does not match")
+        if payload.get("run_metadata", {}) != metadata:
+            raise ValueError("resume run metadata/lineage does not match")
         with torch.no_grad():
             model.K.copy_(payload["K"])
             model.B.copy_(payload["B"])
@@ -136,6 +202,40 @@ def fit_maximum_likelihood(
             negative_sampler.remote_tasks_used = int(payload.get("remote_tasks_used", 0))
     started = time.perf_counter()
 
+    # Persist the zero/pre-step state before the first remote request.  If a
+    # network failure interrupts step 0, the deterministic RNG and stable task
+    # names can be replayed from this checkpoint instead of silently starting a
+    # different run.
+    if checkpoint_dir is not None and resume_checkpoint is None:
+        directory = Path(checkpoint_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        latest = directory / "latest.pt"
+        if latest.exists():
+            raise ValueError(
+                f"checkpoint already exists at {latest}; pass resume_checkpoint explicitly"
+            )
+        initial_payload = {
+            "K": model.K.detach().cpu(),
+            "B": model.B.detach().cpu(),
+            "optimizer": optimizer.state_dict(),
+            "rng_state": rng.bit_generator.state,
+            "config": asdict(config),
+            "sampler_signature": _sampler_signature(negative_sampler),
+            "required_negative_evidence": required_negative_evidence,
+            "run_metadata": metadata,
+            "step": -1,
+            "history": history,
+            "seconds": previous_seconds,
+            "remote_tasks_used": int(getattr(negative_sampler, "remote_tasks_used", 0)),
+        }
+        initial = directory / "initial.pt"
+        initial_temporary = initial.with_suffix(".pt.tmp")
+        torch.save(initial_payload, initial_temporary)
+        initial_temporary.replace(initial)
+        latest_temporary = latest.with_suffix(".pt.tmp")
+        torch.save(initial_payload, latest_temporary)
+        latest_temporary.replace(latest)
+
     for step in range(start_step, config.steps):
         energy_before = model.to_categorical()
         sample_batch = negative_sampler.sample(
@@ -145,6 +245,10 @@ def fit_maximum_likelihood(
             rng,
             step=step,
         )
+        if required_negative_evidence is not None:
+            _require_negative_evidence(
+                sample_batch.diagnostics, required_negative_evidence
+            )
         negatives = sample_batch.states
         if negatives.shape != (config.negative_samples, N_CELLS):
             raise ValueError(
@@ -207,6 +311,8 @@ def fit_maximum_likelihood(
                 "rng_state": rng.bit_generator.state,
                 "config": asdict(config),
                 "sampler_signature": _sampler_signature(negative_sampler),
+                "required_negative_evidence": required_negative_evidence,
+                "run_metadata": metadata,
                 "step": step,
                 "history": history,
                 "seconds": previous_seconds + time.perf_counter() - started,
@@ -233,6 +339,7 @@ def save_training_run(
     result: MLTrainingResult,
     *,
     sampler_name: str,
+    run_metadata: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """Write a compact checkpoint and JSON report without any environment secrets."""
 
@@ -241,6 +348,8 @@ def save_training_run(
     checkpoint = destination / "model.pt"
     report = destination / "metrics.json"
     temporary = checkpoint.with_suffix(".pt.tmp")
+    metadata = {} if run_metadata is None else dict(run_metadata)
+    json.dumps(metadata, ensure_ascii=False, allow_nan=False)
     torch.save(
         {
             "K": model.K.detach().cpu(),
@@ -249,6 +358,7 @@ def save_training_run(
             "sampler": sampler_name,
             "history": result.history,
             "seconds": result.seconds,
+            "run_metadata": metadata,
         },
         temporary,
     )
@@ -258,6 +368,7 @@ def save_training_run(
         "config": asdict(config),
         "sampler": sampler_name,
         "seconds": result.seconds,
+        "run_metadata": metadata,
         "history": result.history,
     }
     report.write_text(

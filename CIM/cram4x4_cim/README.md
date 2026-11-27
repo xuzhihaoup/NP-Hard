@@ -150,6 +150,54 @@ PYTHONPATH=src python scripts/render_real_cim_comparison_gif.py
 
 CIM 端在等待期间不显示伪造的中间棋盘；真机接口只在任务完成后返回整批结果。
 
+## 从零初始化的全程 CIM 负相训练（严格口径）
+
+这里的“全程 CIM”专指：模型从零初始化开始，**每一个训练 step 的全部负相样本都直接来自真实 Kaiwu CIM 返回结果**。它不加载软件 Gibbs checkpoint，也不在 CIM 样本前后插入软件采样或局部修正。完整链路应为：
+
+```text
+K、B 从零/固定随机种子初始化
+  → CPU 生成 factor Gumbel 扰动并完成 QUBO/Ising 编码与整数化
+  → 真实 Kaiwu CIM 执行每个扰动后的全局 MAP
+  → 解码并仅拒绝非法 one-hot 编码
+  → CPU 统计正相/负相矩
+  → Adam 更新 K、B
+  → 下一训练 step 再次提交真实 CIM
+```
+
+以下 CPU 工作不改变“全程 CIM 负相”的口径：枚举 288 个合法终盘并计算正相、生成 Gumbel 扰动、能量编码与量化、解码、充分统计量、loss/诊断量和 Adam 更新。CIM 的职责是为每个扰动问题提供负相候选；它不执行反向传播。
+
+严格禁止在这条实验路径中使用：
+
+- categorical Gibbs、focused Gibbs 或任何 Gibbs 矫正；
+- CPU/GPU simulated annealing、MCMC、逐格 local moves 或启发式 repair；
+- mock/simulator、缓存结果冒充新任务，或远端失败后的任何软件 fallback；
+- 根据行、列、宫是否合法来筛选负样本。
+
+允许拒绝 zero-hot/multi-hot，是因为它们无法解码成 16 个 categorical 变量；一旦完成 one-hot 解码，即使棋盘违反 Sudoku 规则也必须保留为负相样本。若真实任务失败、证据不完整，或在远端任务预算内收集不到足够的 one-hot 样本，训练必须失败停止，而不是换用软件样本补齐。
+
+完整 4×4 模型有 64 个逻辑 one-hot 自旋，加上参考自旋后，每个扰动块占 65 个物理 bit。若平台真实任务确认可用容量为 1,000 bit，则一项任务最多可打包：
+
+\[
+\left\lfloor\frac{1000}{65}\right\rfloor=15,
+\qquad 15\times65=975,
+\]
+
+剩余 25 bit；16 个块需要 1,040 bit，不能放入同一任务。因而在没有 one-hot 拒绝的理想情况下，每 step 收集 \(N\) 个负样本至少需要 \(\lceil N/15\rceil\) 个远端任务。这里的“1,000 bit”和“15 块打包”必须由实际平台任务证据确认，包括设备/求解器标识、提交矩阵维度、任务 ID、任务状态、返回结果和端到端时间；只修改本地容量常数或通过离线测试，不能作为 1,000-bit 真机证据。
+
+专用入口预留为 `scripts/run_real_cim_from_scratch.py`。正式运行前应先核对远端任务预算；示例命令为：
+
+```bash
+PYTHONPATH=src python scripts/run_real_cim_from_scratch.py \
+  --confirm-remote \
+  --cim-max-spins 1000 \
+  --steps 20 \
+  --negative-samples 240 \
+  --max-remote-tasks 960 \
+  --output outputs/train-cim-real-from-scratch
+```
+
+该命令代表待执行的真实远端实验配置，不是当前已有结果。只有脚本保存的 provenance 能证明初始化未加载 checkpoint、所有负相批次均来自新建真实任务、未触发禁用采样器/修正/fallback，并且实际完成多步参数更新后，才可在实验报告中写作“从零初始化、全程真实 CIM 负相训练”。factor Gumbel perturb-and-MAP 仍是近似且可能有偏的负相方法；“纯 CIM 来源”不等于“精确 Boltzmann 采样”。
+
 ## Kaiwu 真机负相
 
 安装 Kaiwu 的 Python 3.10 环境后，只通过进程环境提供许可：

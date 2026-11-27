@@ -1,12 +1,14 @@
 import unittest
 from unittest.mock import patch
 import tempfile
+import hashlib
 from pathlib import Path
 
 import numpy as np
 
 from cram4x4_cim.energy import CRAM4x4, CategoricalEnergy, sufficient_statistics
 from cram4x4_cim.kaiwu_backend import (
+    CIMRequest,
     FakeCIMBackend,
     KaiwuBackend,
     KaiwuCredentialsError,
@@ -106,6 +108,28 @@ class SamplingAndTrainingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pack_blocks([block.copy() for _ in range(9)], max_spins=550)
 
+    def test_1000_spin_request_accepts_fifteen_65_spin_blocks_but_not_sixteen(self):
+        """The 1000-bit profile must be explicit and enforce its own hard limit."""
+
+        block = np.zeros((65, 65), dtype=np.int16)
+        block[0, 1] = block[1, 0] = 1
+        packed, slices = pack_blocks([block.copy() for _ in range(15)], max_spins=1000)
+        self.assertEqual(packed.shape, (975, 975))
+        self.assertEqual(len(slices), 15)
+
+        request = CIMRequest(
+            packed,
+            "cram4x4_1000bit_contract",
+            max_spins=1000,
+            requested_device_profile="spqc-1000",
+        )
+        self.assertEqual(request.matrix.shape, (975, 975))
+        self.assertEqual(request.max_spins, 1000)
+        self.assertEqual(request.requested_device_profile, "spqc-1000")
+
+        with self.assertRaises(ValueError):
+            pack_blocks([block.copy() for _ in range(16)], max_spins=1000)
+
     def test_kaiwu_perturb_sampler_rejects_only_onehot_invalid(self):
         def callback(request):
             blocks = request.matrix.shape[0] // 65
@@ -132,6 +156,43 @@ class SamplingAndTrainingTests(unittest.TestCase):
         self.assertEqual(batch.diagnostics["onehot_valid_rate"], 1.0)
         self.assertEqual(batch.diagnostics["sudoku_valid_rate"], 0.0)
         self.assertEqual(len(backend.requests), 2)
+
+    def test_fake_cim_diagnostics_cannot_claim_hardware_evidence_or_postprocessing(self):
+        """A fake backend must be auditable and must never masquerade as pure real CIM."""
+
+        def callback(request):
+            blocks = request.matrix.shape[0] // 65
+            categorical_zero = np.tile(np.array([1, -1, -1, -1], dtype=np.int8), 16)
+            raw_block = np.concatenate((categorical_zero, np.array([1], dtype=np.int8)))
+            return np.tile(np.tile(raw_block, blocks), (10, 1))
+
+        backend = FakeCIMBackend(callback)
+        sampler = KaiwuPerturbAndMapSampler(
+            backend,
+            matrix_scale=16.0,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+        )
+        batch = sampler.sample(
+            CRAM4x4().to_categorical(),
+            1,
+            1.0,
+            np.random.default_rng(13),
+        )
+
+        self.assertNotEqual(batch.diagnostics["evidence"], "real-cim")
+        self.assertIs(batch.diagnostics["hardware_generated"], False)
+        self.assertEqual(batch.diagnostics["post_cim_gibbs_sweeps"], 0)
+        self.assertEqual(batch.diagnostics["post_cim_local_moves"], 0)
+        self.assertEqual(len(backend.requests), 1)
+        expected_hash = hashlib.sha256(
+            backend.requests[0].matrix.tobytes(order="C")
+        ).hexdigest()
+        reported_hashes = batch.diagnostics["packed_matrix_sha256"]
+        self.assertIsInstance(reported_hashes, list)
+        self.assertEqual(len(reported_hashes), len(backend.requests))
+        self.assertGreaterEqual(len(reported_hashes[0]), 12)
+        self.assertTrue(expected_hash.startswith(reported_hashes[0]))
 
     def test_remote_task_budget_is_cumulative(self):
         def callback(request):
@@ -197,6 +258,42 @@ class SamplingAndTrainingTests(unittest.TestCase):
                 FixedNegativeSampler(),
                 MLTrainingConfig(steps=1, negative_samples=4, l2=float("nan")),
             )
+
+    def test_required_real_cim_evidence_rejects_before_parameter_update(self):
+        """Strict CIM training must fail closed before Adam can mutate K or B."""
+
+        class NonHardwareSampler:
+            def sample(self, energy, n_samples, temperature, rng, *, step=0):
+                del energy, temperature, rng, step
+                return SampleBatch(
+                    np.zeros((n_samples, 16), dtype=np.int64),
+                    {
+                        "sampler": "fake-cim",
+                        "evidence": "fake-cim",
+                        "hardware_generated": False,
+                        "post_cim_gibbs_sweeps": 0,
+                        "post_cim_local_moves": 0,
+                    },
+                )
+
+        model = CRAM4x4()
+        before_k = model.K.detach().cpu().numpy().copy()
+        before_b = model.B.detach().cpu().numpy().copy()
+        with self.assertRaises((RuntimeError, ValueError)):
+            fit_maximum_likelihood(
+                model,
+                enumerate_solutions(),
+                NonHardwareSampler(),
+                MLTrainingConfig(
+                    steps=1,
+                    negative_samples=8,
+                    learning_rate=0.05,
+                    l2=0.0,
+                ),
+                required_negative_evidence="real-cim",
+            )
+        np.testing.assert_array_equal(model.K.detach().cpu().numpy(), before_k)
+        np.testing.assert_array_equal(model.B.detach().cpu().numpy(), before_b)
 
     def test_step_checkpoint_can_resume_optimizer_and_rng(self):
         positives = enumerate_solutions()

@@ -162,7 +162,9 @@ def _sampler_from_args(args: argparse.Namespace):
             "Kaiwu training creates quota-consuming remote tasks; pass --confirm-remote "
             "after reviewing kaiwu-dry-run and the task budget"
         )
-    blocks_per_task = 550 // 65
+    if args.cim_max_spins not in (550, 1000):
+        raise ValueError("--cim-max-spins must be 550 or 1000")
+    blocks_per_task = args.cim_max_spins // 65
     minimum_tasks = args.steps * math.ceil(args.negative_samples / blocks_per_task)
     if minimum_tasks > args.max_remote_tasks:
         raise ValueError(
@@ -173,6 +175,7 @@ def _sampler_from_args(args: argparse.Namespace):
         checkpoint_dir=Path(args.output) / "kaiwu_checkpoints",
         poll_seconds=args.poll_seconds,
         timeout_seconds=args.timeout_seconds,
+        project_no=args.kaiwu_project_no,
     )
     return KaiwuPerturbAndMapSampler(
         backend=backend,
@@ -181,6 +184,9 @@ def _sampler_from_args(args: argparse.Namespace):
         unary_scale=args.unary_scale,
         pairwise_scale=args.pairwise_scale,
         inner_sample_number=args.cim_sample_number,
+        max_physical_spins=args.cim_max_spins,
+        requested_device_profile=f"spqc-{args.cim_max_spins}",
+        task_mode=args.cim_task_mode,
         maximum_submission_factor=args.maximum_submission_factor,
         maximum_remote_tasks=args.max_remote_tasks,
         maximum_quantization_resamples=args.maximum_quantization_resamples,
@@ -317,8 +323,8 @@ def command_solve(args: argparse.Namespace) -> int:
             # placeholder avoids requiring credentials/quota for a complete board.
             sampler = CategoricalGibbsSampler(chains=1, burn_in_sweeps=0)
         else:
-            if not 2 <= args.max_physical_spins <= 550:
-                raise ValueError("--max-physical-spins must be in [2, 550]")
+            if args.max_physical_spins not in (550, 1000):
+                raise ValueError("--cim-max-spins must be 550 or 1000")
             physical_spins = free_variables * N_VALUES + 1
             blocks_per_task = args.max_physical_spins // physical_spins
             if blocks_per_task < 1:
@@ -341,6 +347,7 @@ def command_solve(args: argparse.Namespace) -> int:
                 checkpoint_dir=args.kaiwu_checkpoint_dir,
                 poll_seconds=args.poll_seconds,
                 timeout_seconds=args.timeout_seconds,
+                project_no=args.kaiwu_project_no,
             )
             sampler = KaiwuPerturbAndMapSampler(
                 backend=backend,
@@ -350,6 +357,8 @@ def command_solve(args: argparse.Namespace) -> int:
                 pairwise_scale=args.pairwise_scale,
                 inner_sample_number=args.cim_sample_number,
                 max_physical_spins=args.max_physical_spins,
+                requested_device_profile=f"spqc-{args.max_physical_spins}",
+                task_mode=args.cim_task_mode,
                 maximum_submission_factor=args.maximum_submission_factor,
                 maximum_remote_tasks=args.max_remote_tasks,
                 maximum_quantization_resamples=args.maximum_quantization_resamples,
@@ -410,6 +419,11 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--unary-scale", type=float, default=0.2)
     train.add_argument("--pairwise-scale", type=float, default=0.9)
     train.add_argument("--cim-sample-number", type=int, default=10)
+    train.add_argument("--cim-max-spins", type=int, choices=(550, 1000), default=550)
+    train.add_argument(
+        "--cim-task-mode", choices=("sampling", "optimization"), default="sampling"
+    )
+    train.add_argument("--kaiwu-project-no")
     train.add_argument("--poll-seconds", type=float, default=5.0)
     train.add_argument("--timeout-seconds", type=float, default=1800.0)
     train.add_argument("--task-prefix", default="cram4x4_neg")
@@ -437,7 +451,14 @@ def build_parser() -> argparse.ArgumentParser:
     dry.add_argument("--unary-scale", type=float, default=0.2)
     dry.add_argument("--pairwise-scale", type=float, default=0.9)
     dry.add_argument("--perturbations", type=int, default=64)
-    dry.add_argument("--max-spins", type=int, default=550)
+    dry.add_argument(
+        "--max-spins",
+        "--cim-max-spins",
+        dest="max_spins",
+        type=int,
+        choices=(550, 1000),
+        default=550,
+    )
     dry.set_defaults(function=command_kaiwu_dry_run)
 
     solve = subcommands.add_parser(
@@ -468,7 +489,18 @@ def build_parser() -> argparse.ArgumentParser:
     solve.add_argument("--unary-scale", type=float, default=0.2)
     solve.add_argument("--pairwise-scale", type=float, default=0.9)
     solve.add_argument("--cim-sample-number", type=int, default=10)
-    solve.add_argument("--max-physical-spins", type=int, default=550)
+    solve.add_argument(
+        "--max-physical-spins",
+        "--cim-max-spins",
+        dest="max_physical_spins",
+        type=int,
+        choices=(550, 1000),
+        default=550,
+    )
+    solve.add_argument(
+        "--cim-task-mode", choices=("sampling", "optimization"), default="sampling"
+    )
+    solve.add_argument("--kaiwu-project-no")
     solve.add_argument("--maximum-submission-factor", type=int, default=4)
     solve.add_argument("--maximum-quantization-resamples", type=int, default=20)
     solve.add_argument("--max-remote-tasks", type=int, default=8)

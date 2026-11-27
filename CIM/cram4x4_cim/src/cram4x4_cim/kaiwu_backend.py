@@ -7,6 +7,7 @@ real ``KaiwuBackend`` is asked to solve a request.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import importlib
 import os
 from pathlib import Path
@@ -50,13 +51,29 @@ class CIMRequest:
     task_name: str
     sample_number: int = 10
     sort_solutions: bool = False
+    max_spins: int = 550
+    task_mode: str = "sampling"
+    requested_device_profile: str = "spqc-550"
 
     def __post_init__(self) -> None:
-        matrix = validate_integer_matrix(self.matrix).copy()
+        if not 2 <= self.max_spins <= 1000:
+            raise ValueError("max_spins must be in [2, 1000]")
+        matrix = validate_integer_matrix(self.matrix, max_spins=self.max_spins).copy()
         if not self.task_name.strip():
             raise ValueError("task_name must be nonempty")
-        if not 10 <= self.sample_number <= 2000:
+        if self.task_mode not in {"sampling", "optimization"}:
+            raise ValueError("task_mode must be 'sampling' or 'optimization'")
+        if self.task_mode == "sampling" and not 10 <= self.sample_number <= 2000:
             raise ValueError("Kaiwu Sampling sample_number must be in [10, 2000]")
+        if not self.requested_device_profile.strip():
+            raise ValueError("requested_device_profile must be nonempty")
+        known_profiles = {"spqc-550": 550, "spqc-1000": 1000}
+        if self.requested_device_profile in known_profiles:
+            expected = known_profiles[self.requested_device_profile]
+            if self.max_spins != expected:
+                raise ValueError(
+                    f"profile {self.requested_device_profile!r} requires max_spins={expected}"
+                )
         matrix.setflags(write=False)
         object.__setattr__(self, "matrix", matrix)
 
@@ -66,7 +83,7 @@ class CIMBackend(Protocol):
 
 
 def validate_integer_matrix(matrix: np.ndarray, *, max_spins: int = 550) -> np.ndarray:
-    """Validate the conservative matrix contract used by the SPQC-550 adapter."""
+    """Validate the integer matrix contract for an explicit CIM spin capacity."""
 
     values = np.asarray(matrix)
     if values.ndim != 2 or values.shape[0] != values.shape[1] or values.shape[0] < 2:
@@ -168,12 +185,14 @@ class FakeCIMBackend:
 
 @dataclass
 class KaiwuBackend:
-    """Thin, lazy Kaiwu 1.4.1 Sampling backend with stable-task retry semantics."""
+    """Thin, lazy Kaiwu 1.4.1 backend with stable-task retry semantics."""
 
     checkpoint_dir: str | Path = "outputs/kaiwu_checkpoints"
     poll_seconds: float = 5.0
     timeout_seconds: float = 1800.0
     max_attempts: int = 5
+    project_no: str | None = None
+    solve_records: list[dict[str, Any]] = field(default_factory=list, init=False)
 
     def _connect(self) -> tuple[Any, Any]:
         user_id = os.environ.get("LICENSE_USER_ID")
@@ -196,11 +215,16 @@ class KaiwuBackend:
         return kw, task_mode
 
     def solve(self, request: CIMRequest) -> np.ndarray:
-        matrix = validate_integer_matrix(request.matrix)
+        matrix = validate_integer_matrix(request.matrix, max_spins=request.max_spins)
         if self.poll_seconds <= 0 or self.timeout_seconds <= 0 or self.max_attempts < 1:
             raise ValueError("poll/timeout/max_attempts must be positive")
         kw, task_mode = self._connect()
         started = time.monotonic()
+        matrix_hash = hashlib.sha256(matrix.tobytes(order="C")).hexdigest()
+        checkpoint = Path(self.checkpoint_dir)
+        preexisting_files = sorted(
+            path.name for path in checkpoint.glob(f"{request.task_name}_*_results.pkl")
+        )
         attempt = 0
         last_error: Exception | None = None
         transient_markers = (
@@ -214,11 +238,17 @@ class KaiwuBackend:
         )
         while time.monotonic() - started < self.timeout_seconds:
             try:
+                optimizer_kwargs: dict[str, Any] = {
+                    "task_name": request.task_name,
+                    "wait": False,
+                    "task_mode": getattr(task_mode, request.task_mode.upper()),
+                }
+                if self.project_no is not None:
+                    optimizer_kwargs["project_no"] = self.project_no
+                if request.task_mode == "sampling":
+                    optimizer_kwargs["sample_number"] = request.sample_number
                 optimizer = kw.cim.CIMOptimizer(
-                    task_name=request.task_name,
-                    wait=False,
-                    task_mode=task_mode.SAMPLING,
-                    sample_number=request.sample_number,
+                    **optimizer_kwargs,
                 )
                 while time.monotonic() - started < self.timeout_seconds:
                     result = optimizer.solve(
@@ -227,7 +257,45 @@ class KaiwuBackend:
                         sort_solutions=request.sort_solutions,
                     )
                     if result is not None:
-                        return normalize_spin_result(result, matrix.shape[0])
+                        normalized = normalize_spin_result(result, matrix.shape[0])
+                        result_files = sorted(
+                            path.name
+                            for path in checkpoint.glob(
+                                f"{request.task_name}_*_results.pkl"
+                            )
+                        )
+                        task_ids: list[str] = []
+                        prefix = f"{request.task_name}_"
+                        suffix = "_results.pkl"
+                        for filename in result_files:
+                            if filename.startswith(prefix) and filename.endswith(suffix):
+                                task_ids.append(filename[len(prefix) : -len(suffix)])
+                        self.solve_records.append(
+                            {
+                                "source": "kaiwu.cim.CIMOptimizer.solve",
+                                "task_name": request.task_name,
+                                "task_mode": request.task_mode,
+                                "project_no": self.project_no,
+                                "requested_device_profile": request.requested_device_profile,
+                                "max_spins": request.max_spins,
+                                "submitted_spins": int(matrix.shape[0]),
+                                "matrix_sha256": matrix_hash,
+                                "matrix_minimum": int(matrix.min()),
+                                "matrix_maximum": int(matrix.max()),
+                                "returned_shape": list(normalized.shape),
+                                "result_sha256": hashlib.sha256(
+                                    np.ascontiguousarray(normalized).tobytes(order="C")
+                                ).hexdigest(),
+                                "checkpoint_preexisting": bool(preexisting_files),
+                                "checkpoint_result_files": result_files,
+                                "platform_task_ids_from_checkpoint": task_ids,
+                                "elapsed_seconds": time.monotonic() - started,
+                                "capacity_over_550_verified_by_result": bool(
+                                    matrix.shape[0] > 550
+                                ),
+                            }
+                        )
+                        return normalized
                     remaining = self.timeout_seconds - (time.monotonic() - started)
                     if remaining <= 0:
                         break
@@ -238,7 +306,9 @@ class KaiwuBackend:
                 if "非标准矩阵文件" in message or "Non-standard matrix file" in message:
                     raise KaiwuTaskError("Kaiwu rejected the submitted matrix") from error
                 if "补充配额" in message or "资源不足" in message:
-                    raise KaiwuTaskError("Kaiwu Sampling quota or resource is unavailable") from error
+                    raise KaiwuTaskError(
+                        f"Kaiwu {request.task_mode} quota or resource is unavailable"
+                    ) from error
                 attempt += 1
                 transient = any(marker in message for marker in transient_markers)
                 if not transient or attempt >= self.max_attempts:
@@ -301,6 +371,9 @@ class KaiwuPerturbAndMapSampler:
     pairwise_scale: float = 0.9
     inner_sample_number: int = 10
     max_physical_spins: int = 550
+    requested_device_profile: str = "spqc-550"
+    task_mode: str = "sampling"
+    fill_device_capacity: bool = False
     maximum_submission_factor: int = 4
     maximum_remote_tasks: int = 64
     maximum_quantization_resamples: int = 20
@@ -325,6 +398,18 @@ class KaiwuPerturbAndMapSampler:
             or self.maximum_quantization_resamples < 0
         ):
             raise ValueError("submission/task budgets must be positive and resamples nonnegative")
+        if not 2 <= self.max_physical_spins <= 1000:
+            raise ValueError("max_physical_spins must be in [2, 1000]")
+        if self.task_mode not in {"sampling", "optimization"}:
+            raise ValueError("task_mode must be 'sampling' or 'optimization'")
+        known_profiles = {"spqc-550": 550, "spqc-1000": 1000}
+        if self.requested_device_profile in known_profiles:
+            expected = known_profiles[self.requested_device_profile]
+            if self.max_physical_spins != expected:
+                raise ValueError(
+                    f"profile {self.requested_device_profile!r} requires "
+                    f"max_physical_spins={expected}"
+                )
         canonical = energy.canonicalized() if self.canonicalize_gauge else energy
         base = qubo_to_ising(categorical_to_qubo(canonical, self.onehot_penalty))
         try:
@@ -345,16 +430,25 @@ class KaiwuPerturbAndMapSampler:
         submitted = 0
         shard = 0
         task_names: list[str] = []
+        packed_matrix_hashes: list[str] = []
+        raw_result_hashes: list[str] = []
+        backend_task_records: list[dict[str, Any]] = []
+        submitted_blocks_per_task: list[int] = []
         quantization_max: list[float] = []
         quantization_resamples = 0
         limit = n_samples * self.maximum_submission_factor
 
         while len(accepted) < n_samples and submitted < limit:
-            block_count = min(
-                blocks_per_task,
-                limit - submitted,
-                max(1, n_samples - len(accepted)),
-            )
+            if self.fill_device_capacity:
+                # Extra accepted states are discarded after decoding; this avoids
+                # a long tail of one-block tasks when only one sample is missing.
+                block_count = min(blocks_per_task, limit - submitted)
+            else:
+                block_count = min(
+                    blocks_per_task,
+                    limit - submitted,
+                    max(1, n_samples - len(accepted)),
+                )
             integer_blocks: list[np.ndarray] = []
             for _ in range(block_count):
                 for attempt in range(self.maximum_quantization_resamples + 1):
@@ -379,9 +473,11 @@ class KaiwuPerturbAndMapSampler:
                 integer_blocks.append(quantized.integer)
                 quantization_max.append(quantized.maximum_absolute_error)
             packed, slices = pack_blocks(integer_blocks, max_spins=self.max_physical_spins)
-            packed_hash = __import__("hashlib").sha256(packed.tobytes(order="C")).hexdigest()[:12]
+            packed_full_hash = hashlib.sha256(packed.tobytes(order="C")).hexdigest()
+            packed_hash = packed_full_hash[:12]
             task_name = (
-                f"{self.task_prefix}_s{step:04d}_p{shard:04d}"
+                f"{self.task_prefix}_{self.task_mode}_m{self.max_physical_spins}"
+                f"_s{step:04d}_p{shard:04d}"
                 f"_n{self.inner_sample_number}_{packed_hash}"
             )
             request = CIMRequest(
@@ -389,6 +485,9 @@ class KaiwuPerturbAndMapSampler:
                 task_name,
                 sample_number=self.inner_sample_number,
                 sort_solutions=False,
+                max_spins=self.max_physical_spins,
+                task_mode=self.task_mode,
+                requested_device_profile=self.requested_device_profile,
             )
             if self.remote_tasks_used >= self.maximum_remote_tasks:
                 raise RuntimeError(
@@ -397,6 +496,16 @@ class KaiwuPerturbAndMapSampler:
                 )
             self.remote_tasks_used += 1
             raw = self.backend.solve(request)
+            raw_result_hashes.append(
+                hashlib.sha256(np.ascontiguousarray(raw).tobytes(order="C")).hexdigest()
+            )
+            if type(self.backend) is KaiwuBackend:
+                if not self.backend.solve_records:
+                    raise RuntimeError("Kaiwu backend returned without an audit record")
+                record = self.backend.solve_records[-1]
+                if record.get("task_name") != task_name:
+                    raise RuntimeError("Kaiwu backend audit record does not match request")
+                backend_task_records.append(dict(record))
             chosen_raw = select_blockwise_map(raw, integer_blocks, slices, rng=rng)
             logical = decode_reference_spin(chosen_raw)
             binary = spins_to_binary(logical)
@@ -407,7 +516,9 @@ class KaiwuPerturbAndMapSampler:
                 )
                 accepted.extend(decoded)
             submitted += block_count
+            submitted_blocks_per_task.append(block_count)
             task_names.append(task_name)
+            packed_matrix_hashes.append(packed_full_hash)
             shard += 1
 
         if len(accepted) < n_samples:
@@ -416,15 +527,31 @@ class KaiwuPerturbAndMapSampler:
                 "increase onehot_penalty or maximum_submission_factor"
             )
         states = np.asarray(accepted[:n_samples], dtype=np.int64)
+        real_hardware_backend = type(self.backend) is KaiwuBackend
         diagnostics: dict[str, Any] = {
             "sampler": "kaiwu_factor_perturb_and_map",
+            "evidence": "real-cim" if real_hardware_backend else "non-hardware-backend",
+            "hardware_generated": real_hardware_backend,
             "approximate_boltzmann": True,
+            "post_cim_gibbs_sweeps": 0,
+            "post_cim_local_moves": 0,
+            "invalid_encoding_policy": "reject_and_resubmit",
             "requested_samples": n_samples,
             "submitted_perturbations": submitted,
             "onehot_valid_rate": len(accepted) / submitted,
             "tasks": len(task_names),
             "cumulative_remote_tasks": self.remote_tasks_used,
             "task_names": task_names,
+            "submitted_blocks_per_task": submitted_blocks_per_task,
+            "packed_matrix_sha256": packed_matrix_hashes,
+            "raw_result_sha256": raw_result_hashes,
+            "backend_task_records": backend_task_records,
+            "task_mode": self.task_mode,
+            "fill_device_capacity": self.fill_device_capacity,
+            "requested_device_profile": self.requested_device_profile,
+            # The SDK has no device selector.  A requested profile becomes verified
+            # only after the platform task metadata/console identifies the resource.
+            "device_resource_verified": False,
             "logical_spins_per_block": base.n_spins,
             "physical_spins_per_block": physical_per_block,
             "blocks_per_task": blocks_per_task,
