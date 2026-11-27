@@ -550,6 +550,12 @@ class KaiwuPerturbAndMapSampler:
             "evidence": "real-cim" if real_hardware_backend else "non-hardware-backend",
             "hardware_generated": real_hardware_backend,
             "approximate_boltzmann": True,
+            # Fail-closed provenance: these explicit fields let downstream
+            # training/report code prove that no software sampler, fallback,
+            # or Sudoku-oracle filtering altered the CIM negative states.
+            "fallback_backend": None,
+            "software_negative_samples": 0,
+            "sudoku_filter_on_negative_states": False,
             "post_cim_gibbs_sweeps": 0,
             "post_cim_local_moves": 0,
             "invalid_encoding_policy": "reject_and_resubmit",

@@ -182,6 +182,10 @@ class SamplingAndTrainingTests(unittest.TestCase):
 
         self.assertNotEqual(batch.diagnostics["evidence"], "real-cim")
         self.assertIs(batch.diagnostics["hardware_generated"], False)
+        self.assertIsNone(batch.diagnostics["fallback_backend"])
+        self.assertIs(type(batch.diagnostics["software_negative_samples"]), int)
+        self.assertEqual(batch.diagnostics["software_negative_samples"], 0)
+        self.assertIs(batch.diagnostics["sudoku_filter_on_negative_states"], False)
         self.assertEqual(batch.diagnostics["post_cim_gibbs_sweeps"], 0)
         self.assertEqual(batch.diagnostics["post_cim_local_moves"], 0)
         self.assertEqual(len(backend.requests), 1)

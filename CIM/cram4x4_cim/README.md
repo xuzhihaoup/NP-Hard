@@ -116,6 +116,21 @@ PYTHONPATH=src python scripts/run_real_ab_smoke.py --confirm-remote
 
 当前实测结果：
 
+- **最新严格主结果：** `K/B` 从全零开始完成 20 步真实 CIM 负相训练，1,200 个
+  接受负样本全部来自 85 个 Kaiwu 任务；软件负相、后处理 Gibbs、局部搜索和
+  fallback 均为 0；训练任务均成功提交并返回 975-spin 矩阵；
+- 最终模型对 288 个合法终盘的 4,608 个单格条件预测 top-1 为 99.41%；
+- 使用冻结模型做纯真实 CIM 条件 MAP 推理，8 个自由格编译为 33-spin block，
+  30 块打包为 990-spin 矩阵；`matrix_scale=24`、Sampling 返回 100 行时，校准
+  smoke 的 4 道 8-clue 唯一解题为 4/4；
+- 冻结上述配置后，以新 `suite_seed=20261129` 在 16 道不同 8-clue 题上进行主评测：
+  最终输出 14/16（87.5%），正确目标进入候选集 15/16（93.75%）；case 7 是候选
+  未命中，case 15 是模型能量把已命中的目标排在非法状态之后；
+- 完整严格口径、训练审计、推理对照和复现命令见
+  [`PURE_CIM_EXPERIMENT_REPORT.md`](PURE_CIM_EXPERIMENT_REPORT.md)。
+
+以下是此前的软件与小预算真机历史基线：
+
 - 软件 Gibbs ML：80 步、每步 256 个负样本，280.35 秒；最终负样本 Sudoku
   合法率 81.64%；
 - 学得模型对 288 个合法终盘的 4,608 个单格条件预测 top-1 为 100%，最小
@@ -132,8 +147,9 @@ PYTHONPATH=src python scripts/run_real_ab_smoke.py --confirm-remote
 - 真机更新后的模型在 4 道 8-clue 唯一解题上，Focused Gibbs 与 Kaiwu CIM
   均为 4/4；CIM 的 64 个条件样本全部合法，总端到端时间 203.53 秒。
 
-详细结果见 `EXPERIMENT_REPORT.md`、`outputs/final_ab_simulator/` 与
-`outputs/final_ab_real_smoke/`。
+历史结果见 `EXPERIMENT_REPORT.md`、`outputs/final_ab_simulator/` 与
+`outputs/final_ab_real_smoke/`；不要把其中的软件 checkpoint 微调当作最新的从零
+纯 CIM 训练结果。
 
 推理可视化：
 
@@ -175,28 +191,50 @@ K、B 从零/固定随机种子初始化
 
 允许拒绝 zero-hot/multi-hot，是因为它们无法解码成 16 个 categorical 变量；一旦完成 one-hot 解码，即使棋盘违反 Sudoku 规则也必须保留为负相样本。若真实任务失败、证据不完整，或在远端任务预算内收集不到足够的 one-hot 样本，训练必须失败停止，而不是换用软件样本补齐。
 
-完整 4×4 模型有 64 个逻辑 one-hot 自旋，加上参考自旋后，每个扰动块占 65 个物理 bit。若平台真实任务确认可用容量为 1,000 bit，则一项任务最多可打包：
+完整 4×4 模型有 64 个逻辑 one-hot 自旋，加上参考自旋后，每个扰动块占 65 个物理 bit。`--cim-max-spins 1000` 控制本地编译和打包上限，因此一项任务最多可打包：
 
 \[
 \left\lfloor\frac{1000}{65}\right\rfloor=15,
 \qquad 15\times65=975,
 \]
 
-剩余 25 bit；16 个块需要 1,040 bit，不能放入同一任务。因而在没有 one-hot 拒绝的理想情况下，每 step 收集 \(N\) 个负样本至少需要 \(\lceil N/15\rceil\) 个远端任务。这里的“1,000 bit”和“15 块打包”必须由实际平台任务证据确认，包括设备/求解器标识、提交矩阵维度、任务 ID、任务状态、返回结果和端到端时间；只修改本地容量常数或通过离线测试，不能作为 1,000-bit 真机证据。
+剩余 25 bit；16 个块需要 1,040 bit，不能放入同一任务。因而在没有 one-hot 拒绝的理想情况下，每 step 收集 \(N\) 个负样本至少需要 \(\lceil N/15\rceil\) 个远端任务。实际训练已经成功提交并收到 975×975 矩阵结果，证明任务执行宽度大于 550 spins。当前 SDK 没有设备选择接口，结果记录也未返回可独立核实的平台资源型号，因此不能据此宣称具体“1000-bit 设备标签”已经确认。
 
-专用入口预留为 `scripts/run_real_cim_from_scratch.py`。正式运行前应先核对远端任务预算；示例命令为：
+专用入口为 `scripts/run_real_cim_from_scratch.py`。已完成主运行的等价配置为：
 
 ```bash
 PYTHONPATH=src python scripts/run_real_cim_from_scratch.py \
   --confirm-remote \
+  --run-id purecim1000_main_20261128a \
   --cim-max-spins 1000 \
   --steps 20 \
-  --negative-samples 240 \
-  --max-remote-tasks 960 \
-  --output outputs/train-cim-real-from-scratch
+  --negative-samples 60 \
+  --onehot-penalty 8 \
+  --matrix-scale 16 \
+  --unary-scale 0.2 \
+  --pairwise-scale 0.9 \
+  --maximum-submission-factor 2 \
+  --max-remote-tasks 160 \
+  --output outputs/train-cim-real-from-scratch-1000-main-20261128a
 ```
 
-该命令代表待执行的真实远端实验配置，不是当前已有结果。只有脚本保存的 provenance 能证明初始化未加载 checkpoint、所有负相批次均来自新建真实任务、未触发禁用采样器/修正/fallback，并且实际完成多步参数更新后，才可在实验报告中写作“从零初始化、全程真实 CIM 负相训练”。factor Gumbel perturb-and-MAP 仍是近似且可能有偏的负相方法；“纯 CIM 来源”不等于“精确 Boltzmann 采样”。
+本次已完成 20 步、85 个真实任务、1,200 个接受负样本，训练墙钟时间 2,354.77 s。
+factor Gumbel perturb-and-MAP 仍是近似且可能有偏的负相方法；“纯 CIM 来源”不等于
+“精确 Boltzmann 采样”。最终纯 CIM MAP 推理命令为：
+
+```bash
+PYTHONPATH=src python scripts/run_pure_cim_inference.py \
+  --confirm-remote \
+  --checkpoint outputs/train-cim-real-from-scratch-1000-main-20261128a/model.pt \
+  --run-id purecimmap24n100_eval16_20261128b \
+  --puzzles 16 --clues 8 --samples 30 \
+  --suite-seed 20261129 --evaluation-seed 91300 \
+  --cim-max-spins 1000 --cim-sample-number 100 \
+  --onehot-penalty 8 --matrix-scale 24 \
+  --unary-scale 0 --pairwise-scale 0 \
+  --max-remote-tasks 64 \
+  --output outputs/pure-cim-map-scale24-n100-eval16-20261128b
+```
 
 ## Kaiwu 真机负相
 
@@ -259,7 +297,7 @@ E_{\rm device}(x)=-x^\top Mx=E_I(s)-c'.
 - 量化 scale 会改变动态范围和有效温度，每次修改都必须重新校准。
 - 288 个合法解可被冲突能量逐渐完全分离；当前训练器使用 L2 和参数裁剪防止参数无界增长，后续正式长训练还应加入验证门控和早停。
 
-## 当前验收边界与下一步
+## 当前验收边界
 
 已经完成并通过离线测试：
 
@@ -270,19 +308,22 @@ E_{\rm device}(x)=-x^\top Mx=E_I(s)-c'.
 - M5 软件/接口部分：Focused Gibbs、clue 精确消元、条件 CIM 编译、完整棋盘
   重建、同题 A/B 评测、Kaiwu 延迟连接、整数化、65-spin block、550-spin
   打包、逐块 MAP、任务预算、mock 与 CPU 退火接口测试。
+- M6 纯 CIM 主链路：`K/B` 从零初始化，20 步的全部负相候选来自真实
+  `KaiwuBackend`；85 个训练任务均有矩阵/结果 hash、平台 task id 和提交/返回形状；
+  没有软件负相、Gibbs、SA、局部修复或 fallback。
+- M7 纯 CIM 条件推理：冻结最终模型、clue 消元、990-spin 提交和 energy-only 选择；
+  `scale=24`、Sampling 100 行的 4 题校准 smoke 为 4/4；冻结配置后的独立 16 题
+  主评测为 14/16，目标候选命中 15/16。
 
-尚未完成、因此不能宣称“CIM 负相已经准确”的部分：
+当前证据边界：
 
 - 大样本、多温度、多随机种子的 toy 真机 TVD、KL、marginal、ground-hit 校准；
-- 64-spin 模型的 one-hot penalty、matrix scale、有效温度和 perturbation scale 扫描；
+- 64-spin 模型的 one-hot penalty、有效温度和 perturbation scale 完整扫描；
 - 与软件 Gibbs 负相矩及梯度方向的定量比较；
-- 多步 Kaiwu 训练的验证门控和早停；
-- 条件 CIM 已有 4 题真机 smoke；更大测试集、多种 clues 数量和重复运行的
-  time-to-solution 统计仍未完成。
+- 多种 clues 数量、多个随机种子和重复运行的 time-to-solution 统计。
 
 本次发现系统 HTTP/HTTPS 代理会让 Kaiwu 许可下载在 TLS 阶段失败；仅对 Kaiwu
-进程移除代理后，许可与任务提交恢复正常。已经完成 toy smoke、1 步真实负相更新
-和 4 题真机推理，但样本规模仍不足以证明近似负相准确。只有实际走
-`KaiwuBackend` 的结果标为 `real-cim`，CPU SA 结果继续标为 `cim-simulator`。
-
-只有完成上述校准，才应把 `kaiwu-perturb` 从“可运行的近似负相后端”提升为本实验中经过验证的训练采样器。
+进程移除代理后，许可与任务提交恢复正常。只有实际走 `KaiwuBackend` 且通过完整
+任务证据校验的结果标为 `real-cim`，CPU SA 结果继续标为 `cim-simulator`。当前
+结果证明真实 CIM 负相训练链路可运行并能学出有效能量；它不证明 factor
+perturb-and-MAP 是精确 Boltzmann 采样。
