@@ -193,8 +193,12 @@ class KaiwuBackend:
     max_attempts: int = 5
     project_no: str | None = None
     solve_records: list[dict[str, Any]] = field(default_factory=list, init=False)
+    _kw: Any | None = field(default=None, init=False, repr=False)
+    _task_mode: Any | None = field(default=None, init=False, repr=False)
 
     def _connect(self) -> tuple[Any, Any]:
+        if self._kw is not None and self._task_mode is not None:
+            return self._kw, self._task_mode
         user_id = os.environ.get("LICENSE_USER_ID")
         sdk_code = os.environ.get("LICENSE_SDK_CODE")
         if not user_id or not sdk_code:
@@ -212,6 +216,8 @@ class KaiwuBackend:
         checkpoint = Path(self.checkpoint_dir)
         checkpoint.mkdir(parents=True, exist_ok=True)
         kw.common.CheckpointManager.save_dir = str(checkpoint)
+        self._kw = kw
+        self._task_mode = task_mode
         return kw, task_mode
 
     def solve(self, request: CIMRequest) -> np.ndarray:

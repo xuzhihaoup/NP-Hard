@@ -95,6 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=20261128)
     parser.add_argument("--poll-seconds", type=float, default=5.0)
     parser.add_argument("--timeout-seconds", type=float, default=1800.0)
+    parser.add_argument("--max-network-attempts", type=int, default=20)
     return parser
 
 
@@ -105,7 +106,11 @@ def main() -> int:
         parser.error("pass --confirm-remote after reviewing the explicit task budget")
     if args.steps < 1 or args.negative_samples < 1:
         parser.error("steps and negative-samples must be positive")
-    if args.max_remote_tasks < 1 or args.maximum_submission_factor < 1:
+    if (
+        args.max_remote_tasks < 1
+        or args.maximum_submission_factor < 1
+        or args.max_network_attempts < 1
+    ):
         parser.error("remote task and submission budgets must be positive")
 
     output = args.output.resolve()
@@ -164,7 +169,7 @@ def main() -> int:
         checkpoint_dir=output / "kaiwu_checkpoints",
         poll_seconds=args.poll_seconds,
         timeout_seconds=args.timeout_seconds,
-        max_attempts=5,
+        max_attempts=args.max_network_attempts,
         project_no=args.kaiwu_project_no,
     )
     # Exact type check: a fake, simulator, wrapper, or fallback backend is forbidden.
