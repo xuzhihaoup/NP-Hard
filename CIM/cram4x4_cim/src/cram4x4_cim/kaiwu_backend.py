@@ -212,7 +212,18 @@ class KaiwuBackend:
             raise KaiwuUnavailableError(
                 "Kaiwu SDK 1.4.1 is not importable; install the optional kaiwu dependency"
             ) from error
-        kw.license.init(user_id, sdk_code)
+        last_error: Exception | None = None
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                kw.license.init(user_id, sdk_code)
+                break
+            except Exception as error:  # SDK license exceptions are not public/stable.
+                last_error = error
+                if "License download failed" not in str(error) or attempt >= self.max_attempts:
+                    raise
+                time.sleep(min(5.0 * attempt, 30.0))
+        else:  # pragma: no cover - loop either succeeds or raises above.
+            raise KaiwuCredentialsError("Kaiwu license initialization failed") from last_error
         checkpoint = Path(self.checkpoint_dir)
         checkpoint.mkdir(parents=True, exist_ok=True)
         kw.common.CheckpointManager.save_dir = str(checkpoint)
