@@ -56,6 +56,7 @@ def _sampler_signature(sampler: NegativePhaseSampler) -> dict[str, Any]:
         "max_physical_spins",
         "requested_device_profile",
         "task_mode",
+        "candidate_policy",
         "fill_device_capacity",
         "maximum_submission_factor",
         "maximum_quantization_resamples",
@@ -79,12 +80,15 @@ def _require_negative_evidence(
 ) -> None:
     """Fail before an optimizer update if a negative batch lacks its attestation."""
 
-    if diagnostics.get("evidence") != required_evidence:
+    expected_evidence = (
+        "real-cim" if required_evidence == "real-cim-all-returned" else required_evidence
+    )
+    if diagnostics.get("evidence") != expected_evidence:
         raise RuntimeError(
             "negative-phase evidence mismatch: expected "
-            f"{required_evidence!r}, got {diagnostics.get('evidence')!r}"
+            f"{expected_evidence!r}, got {diagnostics.get('evidence')!r}"
         )
-    if required_evidence == "real-cim":
+    if required_evidence in {"real-cim", "real-cim-all-returned"}:
         if diagnostics.get("hardware_generated") is not True:
             raise RuntimeError("real-cim negative batch is not marked hardware-generated")
         if int(diagnostics.get("tasks", 0)) < 1:
@@ -120,6 +124,17 @@ def _require_negative_evidence(
             raise RuntimeError("post-CIM Gibbs correction is forbidden")
         if int(diagnostics.get("post_cim_local_moves", -1)) != 0:
             raise RuntimeError("post-CIM local search is forbidden")
+        if required_evidence == "real-cim-all-returned":
+            if diagnostics.get("candidate_policy") != "all_returned":
+                raise RuntimeError("real-CIM training did not retain all returned rows")
+            if diagnostics.get("all_returned_samples_used") is not True:
+                raise RuntimeError("all-returned CIM attestation is missing")
+            if int(diagnostics.get("discarded_valid_candidates", -1)) != 0:
+                raise RuntimeError("a valid CIM candidate was discarded")
+            returned = int(diagnostics.get("returned_samples", -1))
+            valid = int(diagnostics.get("onehot_valid_candidates", -1))
+            if returned != valid:
+                raise RuntimeError("not every valid CIM candidate entered the negative batch")
 
 
 def fit_maximum_likelihood(
@@ -249,10 +264,15 @@ def fit_maximum_likelihood(
                 sample_batch.diagnostics, required_negative_evidence
             )
         negatives = sample_batch.states
-        if negatives.shape != (config.negative_samples, N_CELLS):
+        if (
+            negatives.ndim != 2
+            or negatives.shape[1] != N_CELLS
+            or len(negatives) < config.negative_samples
+        ):
             raise ValueError(
                 "negative sampler returned "
-                f"{negatives.shape}, expected ({config.negative_samples}, {N_CELLS})"
+                f"{negatives.shape}, expected at least "
+                f"({config.negative_samples}, {N_CELLS})"
             )
         negative_pair, negative_unary = sufficient_statistics(negatives, pairs)
 
@@ -292,6 +312,8 @@ def fit_maximum_likelihood(
             "gradient_norm_before_clip": gradient_norm,
             "parameter_norm": _parameter_norm(model),
             "negative_unique_states": int(len(np.unique(negatives, axis=0))),
+            "negative_samples_requested_minimum": config.negative_samples,
+            "negative_samples_used": int(len(negatives)),
             # Diagnostic only: no negative state is discarded based on this value.
             "negative_sudoku_valid_rate": float(
                 np.mean([is_valid_solution(state) for state in negatives])

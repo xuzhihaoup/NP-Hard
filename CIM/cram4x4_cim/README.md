@@ -7,7 +7,7 @@
 - 120 张自由 `4×4` pair table 和 `16×4` unary table，共 1,984 个参数；
 - 288 个完整合法终盘作为均匀正相；
 - categorical Gibbs 软件负相基线；
-- 可选 Kaiwu factor-perturb-and-MAP 近似负相。
+- 可选 Kaiwu factor-perturbed Sampling 全返回行近似负相。
 
 ## 当前实现
 
@@ -17,7 +17,7 @@ src/cram4x4_cim/
 ├── energy.py         # CRAM4x4、56-peer oracle、充分统计量、clue 消元
 ├── encoding.py       # one-hot、QUBO、Ising、参考自旋、量化
 ├── sampling.py       # categorical Gibbs 和小模型精确枚举器
-├── kaiwu_backend.py  # 延迟加载 SDK、轮询、块打包、扰动 MAP
+├── kaiwu_backend.py  # 延迟加载 SDK、轮询、块打包、全返回行解码
 ├── training.py       # 正相−负相 NLL 梯度和 Adam 更新
 ├── inference.py      # categorical 层 clue 消元和条件采样
 ├── focused_search.py # 原论文风格 focused Gibbs 增量推理
@@ -114,7 +114,7 @@ PYTHONPATH=src python scripts/run_real_ab_smoke.py --confirm-remote
 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（及对应小写变量）；不要修改系统的
 全局代理。授权仍由权限 600 的私密环境文件提供，禁止在命令行或 Markdown 中写值。
 
-当前实测结果：
+当前实测结果（历史 `blockwise-min` 训练，尚未按全返回行口径重训）：
 
 - **最新严格主结果：** `K/B` 从全零开始完成 20 步真实 CIM 负相训练，1,200 个
   接受负样本全部来自 85 个 Kaiwu 任务；软件负相、后处理 Gibbs、局部搜索和
@@ -168,13 +168,14 @@ CIM 端在等待期间不显示伪造的中间棋盘；真机接口只在任务�
 
 ## 从零初始化的全程 CIM 负相训练（严格口径）
 
-这里的“全程 CIM”专指：模型从零初始化开始，**每一个训练 step 的全部负相样本都直接来自真实 Kaiwu CIM 返回结果**。它不加载软件 Gibbs checkpoint，也不在 CIM 样本前后插入软件采样或局部修正。完整链路应为：
+这里的“全程 CIM”专指：模型从零初始化开始，**每一个训练 step 的全部负相样本都直接来自真实 Kaiwu CIM 返回结果**。它不加载软件 Gibbs checkpoint，也不在 CIM 样本前后插入软件采样或局部修正。当前负相统计还要求保留每个 packed block 的每条合法 Sampling 返回行；不能按能量排序、只取最低、去重或截断最后一批。完整链路应为：
 
 ```text
 K、B 从零/固定随机种子初始化
   → CPU 生成 factor Gumbel 扰动并完成 QUBO/Ising 编码与整数化
-  → 真实 Kaiwu CIM 执行每个扰动后的全局 MAP
-  → 解码并仅拒绝非法 one-hot 编码
+  → 真实 Kaiwu CIM 对 packed 扰动块返回 R 条 Sampling 行
+  → 展开为 R×B 个 block-row 候选
+  → 解码并仅拒绝非法 one-hot 编码；重复状态按频次全部保留
   → CPU 统计正相/负相矩
   → Adam 更新 K、B
   → 下一训练 step 再次提交真实 CIM
@@ -198,9 +199,16 @@ K、B 从零/固定随机种子初始化
 \qquad 15\times65=975,
 \]
 
-剩余 25 bit；16 个块需要 1,040 bit，不能放入同一任务。因而在没有 one-hot 拒绝的理想情况下，每 step 收集 \(N\) 个负样本至少需要 \(\lceil N/15\rceil\) 个远端任务。实际训练已经成功提交并收到 975×975 矩阵结果，证明任务执行宽度大于 550 spins。当前 SDK 没有设备选择接口，结果记录也未返回可独立核实的平台资源型号，因此不能据此宣称具体“1000-bit 设备标签”已经确认。
+剩余 25 bit；16 个块需要 1,040 bit，不能放入同一任务。若
+`sample_number=R`，在没有 one-hot 拒绝的理想情况下，每个任务产生 \(15R\) 个
+block-row 候选，每 step 收集至少 \(N\) 个负样本的任务下界为
+\(\lceil N/(15R)\rceil\)。当前默认 `R=2000`，即一个满载任务最多展开约 30,000
+个候选。实际历史训练已经成功提交并收到 975×975 矩阵结果，证明任务执行宽度
+大于 550 spins。当前 SDK 没有设备选择接口，结果记录也未返回可独立核实的平台
+资源型号，因此不能据此宣称具体“1000-bit 设备标签”已经确认。
 
-专用入口为 `scripts/run_real_cim_from_scratch.py`。已完成主运行的等价配置为：
+专用入口为 `scripts/run_real_cim_from_scratch.py`。下面是已完成的历史
+`blockwise-min` 主运行参数；它不是当前全返回行实现的新实验结果：
 
 ```bash
 PYTHONPATH=src python scripts/run_real_cim_from_scratch.py \
@@ -218,9 +226,9 @@ PYTHONPATH=src python scripts/run_real_cim_from_scratch.py \
   --output outputs/train-cim-real-from-scratch-1000-main-20261128a
 ```
 
-本次已完成 20 步、85 个真实任务、1,200 个接受负样本，训练墙钟时间 2,354.77 s。
-factor Gumbel perturb-and-MAP 仍是近似且可能有偏的负相方法；“纯 CIM 来源”不等于
-“精确 Boltzmann 采样”。最终纯 CIM MAP 推理命令为：
+历史运行完成 20 步、85 个真实任务、1,200 个 blockwise-min winner，训练墙钟时间
+2,354.77 s。当前全返回行估计器同样仍可能有偏；“纯 CIM 来源”和“大量 Sampling
+返回行”都不等于“精确 Boltzmann 采样”。最终纯 CIM MAP 推理命令为：
 
 ```bash
 PYTHONPATH=src python scripts/run_pure_cim_inference.py \
@@ -255,6 +263,7 @@ PYTHONPATH=src python -m cram4x4_cim train \
   --max-remote-tasks 8 \
   --steps 1 \
   --negative-samples 32 \
+  --cim-sample-number 2000 \
   --onehot-penalty 4 \
   --matrix-scale 16 \
   --unary-scale 0.2 \
@@ -262,7 +271,10 @@ PYTHONPATH=src python -m cram4x4_cim train \
   --output outputs/train-kaiwu-smoke
 ```
 
-先从 32 个外层扰动做链路验证，不要直接使用 5,000 个样本开始多步训练。完整模型有 64 个逻辑自旋；参考自旋编码后，每个扰动问题占 65 个物理自旋，因此 550-spin 设备一次最多打包 8 个问题。5,000 个负相样本至少需要 625 个远端任务/训练步。
+完整模型有 64 个逻辑自旋；参考自旋编码后，每个扰动问题占 65 个物理自旋，
+因此 550-spin 设备一次最多打包 8 个问题。若 Sampling 每个任务返回 `R` 行，理想
+候选数为 `8R`；例如 `R=2000` 时约为 16,000 个 block-row。所有合法行按重复频次
+进入统计，只拒绝非法 one-hot。
 
 ## 固定数学约定
 
@@ -290,6 +302,7 @@ E_{\rm device}(x)=-x^\top Mx=E_I(s)-c'.
 ## 统计边界
 
 - 负相只拒绝 one-hot 非法编码，绝不按 Sudoku 规则过滤 categorical 状态。
+- Sampling 的全部合法 block-row 都进入负相；不按能量选最低、不去重、不截断。
 - 默认在写入 QUBO 前把 pair row/column mean 吸收到 unary，再把 unary mean 吸收到常数项；该 gauge 变换保持所有合法 categorical 状态能量不变，并减少硬件系数的冗余动态范围。它会改变非法 zero-/multi-hot 状态的能量，所以 Stage-B 必须同时扫描 penalty，并用 `--no-canonicalize-gauge` 做对照。
 - `negative_sudoku_valid_rate` 只是诊断指标。
 - Kaiwu Sampling API 没有指定目标温度；factor Gumbel 扰动也是近似方法。
@@ -307,8 +320,8 @@ E_{\rm device}(x)=-x^\top Mx=E_I(s)-c'.
 - M4 软件部分：正相−负相 NLL 梯度、Adam、L2、参数裁剪、逐 step checkpoint/resume；
 - M5 软件/接口部分：Focused Gibbs、clue 精确消元、条件 CIM 编译、完整棋盘
   重建、同题 A/B 评测、Kaiwu 延迟连接、整数化、65-spin block、550-spin
-  打包、逐块 MAP、任务预算、mock 与 CPU 退火接口测试。
-- M6 纯 CIM 主链路：`K/B` 从零初始化，20 步的全部负相候选来自真实
+  打包、逐块 MAP 与全返回行两种策略、任务预算、mock 与 CPU 退火接口测试。
+- M6 历史纯 CIM 主链路（旧 blockwise-min）：`K/B` 从零初始化，20 步的全部负相候选来自真实
   `KaiwuBackend`；85 个训练任务均有矩阵/结果 hash、平台 task id 和提交/返回形状；
   没有软件负相、Gibbs、SA、局部修复或 fallback。
 - M7 纯 CIM 条件推理：冻结最终模型、clue 消元、990-spin 提交和 energy-only 选择；
@@ -325,5 +338,5 @@ E_{\rm device}(x)=-x^\top Mx=E_I(s)-c'.
 本次发现系统 HTTP/HTTPS 代理会让 Kaiwu 许可下载在 TLS 阶段失败；仅对 Kaiwu
 进程移除代理后，许可与任务提交恢复正常。只有实际走 `KaiwuBackend` 且通过完整
 任务证据校验的结果标为 `real-cim`，CPU SA 结果继续标为 `cim-simulator`。当前
-结果证明真实 CIM 负相训练链路可运行并能学出有效能量；它不证明 factor
-perturb-and-MAP 是精确 Boltzmann 采样。
+历史结果证明真实 CIM 负相训练链路可运行并能学出有效能量；当前全返回行方案尚需
+重新训练和报告。两种结果都不证明获得了精确 Boltzmann 采样。

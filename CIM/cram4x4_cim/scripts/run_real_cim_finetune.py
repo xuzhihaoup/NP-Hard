@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -36,7 +37,7 @@ def main() -> int:
         parser.error("pass --confirm-remote after reviewing the task budget")
     if args.steps < 1 or args.negative_samples < 1 or args.max_remote_tasks < 1:
         parser.error("steps, negative-samples, and max-remote-tasks must be positive")
-    minimum_tasks = args.steps * ((args.negative_samples + 7) // 8)
+    minimum_tasks = args.steps * math.ceil(args.negative_samples / (8 * 2000))
     if minimum_tasks > args.max_remote_tasks:
         parser.error(
             f"at least {minimum_tasks} tasks are required for 65-spin blocks, "
@@ -61,7 +62,9 @@ def main() -> int:
         matrix_scale=16.0,
         unary_scale=0.2,
         pairwise_scale=0.9,
-        inner_sample_number=10,
+        inner_sample_number=2000,
+        candidate_policy="all_returned",
+        fill_device_capacity=True,
         maximum_submission_factor=3,
         maximum_remote_tasks=args.max_remote_tasks,
         maximum_quantization_resamples=20,
@@ -90,7 +93,7 @@ def main() -> int:
         model,
         config,
         result,
-        sampler_name="kaiwu-real-perturb-and-map-finetune",
+        sampler_name="kaiwu-real-factor-perturbed-all-returned-finetune",
     )
     summary = {
         "checkpoint": str(checkpoint),

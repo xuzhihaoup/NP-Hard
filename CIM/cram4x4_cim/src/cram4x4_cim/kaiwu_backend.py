@@ -1,4 +1,4 @@
-"""Kaiwu adapter and factor-perturb-and-MAP negative-phase sampler.
+"""Kaiwu adapter and factor-perturbed negative-phase sampler.
 
 The module is importable without Kaiwu installed and never reads credentials until a
 real ``KaiwuBackend`` is asked to solve a request.
@@ -164,6 +164,29 @@ def select_blockwise_map(
         chosen = int(minima[0] if rng is None else rng.choice(minima))
         selected.append(candidates[chosen].copy())
     return np.stack(selected)
+
+
+def collect_blockwise_samples(
+    raw_states: np.ndarray,
+    slices: list[slice],
+) -> np.ndarray:
+    """Keep every returned row for every packed block.
+
+    A packed CIM row contains one state for each independent block.  If the
+    device returns ``R`` rows for ``B`` blocks, this function returns all
+    ``R * B`` block states.  It deliberately performs no energy sorting,
+    de-duplication, or best-of-N selection so empirical repetition frequencies
+    remain available to the negative-phase estimator.
+    """
+
+    if not slices:
+        raise ValueError("slices must be nonempty")
+    expected_spins = slices[-1].stop
+    states = normalize_spin_result(raw_states, expected_spins)
+    widths = {location.stop - location.start for location in slices}
+    if len(widths) != 1:
+        raise ValueError("all packed blocks must have the same width")
+    return np.concatenate([states[:, location] for location in slices], axis=0)
 
 
 @dataclass
@@ -379,7 +402,14 @@ def perturb_ising_factors(
 
 @dataclass
 class KaiwuPerturbAndMapSampler:
-    """Approximate negative phase: one factor-perturbed MAP state per outer sample."""
+    """Factor-perturbed CIM sampler with an explicit candidate-retention policy.
+
+    ``blockwise_map`` implements the historical perturb-and-MAP behavior: one
+    lowest-integer-energy candidate is retained per perturbation block.
+    ``all_returned`` keeps every returned candidate for every block and is the
+    policy required when CIM Sampling frequencies are used for negative-phase
+    moment estimation.
+    """
 
     backend: CIMBackend
     onehot_penalty: float = 4.0
@@ -390,6 +420,7 @@ class KaiwuPerturbAndMapSampler:
     max_physical_spins: int = 550
     requested_device_profile: str = "spqc-550"
     task_mode: str = "sampling"
+    candidate_policy: str = "blockwise_map"
     fill_device_capacity: bool = False
     maximum_submission_factor: int = 4
     maximum_remote_tasks: int = 64
@@ -419,6 +450,12 @@ class KaiwuPerturbAndMapSampler:
             raise ValueError("max_physical_spins must be in [2, 1000]")
         if self.task_mode not in {"sampling", "optimization"}:
             raise ValueError("task_mode must be 'sampling' or 'optimization'")
+        if self.candidate_policy not in {"blockwise_map", "all_returned"}:
+            raise ValueError(
+                "candidate_policy must be 'blockwise_map' or 'all_returned'"
+            )
+        if self.candidate_policy == "all_returned" and self.task_mode != "sampling":
+            raise ValueError("all_returned candidates require Kaiwu Sampling mode")
         known_profiles = {"spqc-550": 550, "spqc-1000": 1000}
         if self.requested_device_profile in known_profiles:
             expected = known_profiles[self.requested_device_profile]
@@ -453,7 +490,17 @@ class KaiwuPerturbAndMapSampler:
         submitted_blocks_per_task: list[int] = []
         quantization_max: list[float] = []
         quantization_resamples = 0
-        limit = n_samples * self.maximum_submission_factor
+        candidates_per_block = (
+            self.inner_sample_number if self.candidate_policy == "all_returned" else 1
+        )
+        minimum_blocks = max(1, int(np.ceil(n_samples / candidates_per_block)))
+        limit = (
+            blocks_per_task * self.maximum_submission_factor
+            if self.fill_device_capacity
+            else minimum_blocks * self.maximum_submission_factor
+        )
+        returned_rows_per_task: list[int] = []
+        candidate_states_before_onehot = 0
 
         while len(accepted) < n_samples and submitted < limit:
             if self.fill_device_capacity:
@@ -461,10 +508,18 @@ class KaiwuPerturbAndMapSampler:
                 # a long tail of one-block tasks when only one sample is missing.
                 block_count = min(blocks_per_task, limit - submitted)
             else:
+                blocks_needed = max(
+                    1,
+                    int(
+                        np.ceil(
+                            (n_samples - len(accepted)) / candidates_per_block
+                        )
+                    ),
+                )
                 block_count = min(
                     blocks_per_task,
                     limit - submitted,
-                    max(1, n_samples - len(accepted)),
+                    blocks_needed,
                 )
             integer_blocks: list[np.ndarray] = []
             for _ in range(block_count):
@@ -513,6 +568,8 @@ class KaiwuPerturbAndMapSampler:
                 )
             self.remote_tasks_used += 1
             raw = self.backend.solve(request)
+            normalized_raw = normalize_spin_result(raw, packed.shape[0])
+            returned_rows_per_task.append(len(normalized_raw))
             raw_result_hashes.append(
                 hashlib.sha256(np.ascontiguousarray(raw).tobytes(order="C")).hexdigest()
             )
@@ -523,8 +580,14 @@ class KaiwuPerturbAndMapSampler:
                 if record.get("task_name") != task_name:
                     raise RuntimeError("Kaiwu backend audit record does not match request")
                 backend_task_records.append(dict(record))
-            chosen_raw = select_blockwise_map(raw, integer_blocks, slices, rng=rng)
-            logical = decode_reference_spin(chosen_raw)
+            if self.candidate_policy == "all_returned":
+                retained_raw = collect_blockwise_samples(normalized_raw, slices)
+            else:
+                retained_raw = select_blockwise_map(
+                    normalized_raw, integer_blocks, slices, rng=rng
+                )
+            candidate_states_before_onehot += len(retained_raw)
+            logical = decode_reference_spin(retained_raw)
             binary = spins_to_binary(logical)
             valid = onehot_valid_mask(binary, energy.n_variables, energy.n_values)
             if valid.any():
@@ -543,10 +606,23 @@ class KaiwuPerturbAndMapSampler:
                 f"only {len(accepted)} valid one-hot states from {submitted} perturbations; "
                 "increase onehot_penalty or maximum_submission_factor"
             )
-        states = np.asarray(accepted[:n_samples], dtype=np.int64)
+        # For empirical Sampling frequencies, every valid state returned by the
+        # final remote task must remain in the estimator.  Truncating here would
+        # silently bias frequencies toward earlier rows/blocks.  Historical MAP
+        # callers retain the exact-size behavior expected by inference code.
+        retained = (
+            accepted
+            if self.candidate_policy == "all_returned"
+            else accepted[:n_samples]
+        )
+        states = np.asarray(retained, dtype=np.int64)
         real_hardware_backend = type(self.backend) is KaiwuBackend
         diagnostics: dict[str, Any] = {
-            "sampler": "kaiwu_factor_perturb_and_map",
+            "sampler": (
+                "kaiwu_factor_perturbed_sampling"
+                if self.candidate_policy == "all_returned"
+                else "kaiwu_factor_perturb_and_map"
+            ),
             "evidence": "real-cim" if real_hardware_backend else "non-hardware-backend",
             "hardware_generated": real_hardware_backend,
             "approximate_boltzmann": True,
@@ -560,8 +636,20 @@ class KaiwuPerturbAndMapSampler:
             "post_cim_local_moves": 0,
             "invalid_encoding_policy": "reject_and_resubmit",
             "requested_samples": n_samples,
+            "returned_samples": len(states),
+            "candidate_policy": self.candidate_policy,
+            "all_returned_samples_used": self.candidate_policy == "all_returned",
             "submitted_perturbations": submitted,
-            "onehot_valid_rate": len(accepted) / submitted,
+            "returned_rows_per_task": returned_rows_per_task,
+            "candidate_states_before_onehot": candidate_states_before_onehot,
+            "onehot_valid_candidates": len(accepted),
+            "onehot_invalid_candidates": candidate_states_before_onehot - len(accepted),
+            "discarded_valid_candidates": (
+                0
+                if self.candidate_policy == "all_returned"
+                else len(accepted) - len(states)
+            ),
+            "onehot_valid_rate": len(accepted) / candidate_states_before_onehot,
             "tasks": len(task_names),
             "cumulative_remote_tasks": self.remote_tasks_used,
             "task_names": task_names,

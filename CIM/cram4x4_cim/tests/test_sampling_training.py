@@ -13,6 +13,7 @@ from cram4x4_cim.kaiwu_backend import (
     KaiwuBackend,
     KaiwuCredentialsError,
     KaiwuPerturbAndMapSampler,
+    collect_blockwise_samples,
     normalize_spin_result,
     pack_blocks,
     select_blockwise_map,
@@ -92,6 +93,84 @@ class SamplingAndTrainingTests(unittest.TestCase):
         np.testing.assert_array_equal(selected[0], raw[0, :2])
         np.testing.assert_array_equal(selected[1], raw[1, 2:])
         self.assertEqual(normalize_spin_result(np.ones((11, 4)), 4).shape, (11, 4))
+
+    def test_collect_blockwise_samples_keeps_every_row_and_duplicate(self):
+        raw = np.array(
+            [
+                [1, -1, -1, 1],
+                [-1, 1, 1, -1],
+                [-1, 1, 1, -1],
+            ],
+            dtype=np.int8,
+        )
+        collected = collect_blockwise_samples(raw, [slice(0, 2), slice(2, 4)])
+        expected = np.concatenate((raw[:, :2], raw[:, 2:]), axis=0)
+        np.testing.assert_array_equal(collected, expected)
+        self.assertEqual(collected.shape, (6, 2))
+
+    def test_all_returned_policy_preserves_sampling_frequencies(self):
+        def callback(request):
+            blocks = request.matrix.shape[0] // 65
+            rows = []
+            for digit in (0, 1, 1):
+                onehot_spin = np.full((16, 4), -1, dtype=np.int8)
+                onehot_spin[:, digit] = 1
+                block = np.concatenate((onehot_spin.reshape(-1), np.ones(1, dtype=np.int8)))
+                rows.append(np.tile(block, blocks))
+            return np.stack(rows)
+
+        backend = FakeCIMBackend(callback)
+        sampler = KaiwuPerturbAndMapSampler(
+            backend,
+            matrix_scale=16.0,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+            candidate_policy="all_returned",
+        )
+        batch = sampler.sample(
+            CRAM4x4().to_categorical(),
+            2,
+            1.0,
+            np.random.default_rng(17),
+        )
+
+        self.assertEqual(batch.states.shape, (3, 16))
+        np.testing.assert_array_equal(batch.states[0], np.zeros(16, dtype=np.int64))
+        np.testing.assert_array_equal(batch.states[1:], np.ones((2, 16), dtype=np.int64))
+        self.assertEqual(batch.diagnostics["returned_rows_per_task"], [3])
+        self.assertEqual(batch.diagnostics["candidate_states_before_onehot"], 3)
+        self.assertEqual(batch.diagnostics["onehot_valid_candidates"], 3)
+        self.assertEqual(batch.diagnostics["onehot_invalid_candidates"], 0)
+        self.assertEqual(batch.diagnostics["discarded_valid_candidates"], 0)
+        self.assertEqual(batch.diagnostics["returned_samples"], 3)
+        self.assertTrue(batch.diagnostics["all_returned_samples_used"])
+
+    def test_training_uses_an_oversized_negative_batch_without_truncation(self):
+        class FrequencySampler:
+            def sample(self, energy, n_samples, temperature, rng, *, step=0):
+                del energy, temperature, rng, step
+                zeros = np.zeros((n_samples, 16), dtype=np.int64)
+                ones = np.ones((n_samples, 16), dtype=np.int64)
+                return SampleBatch(
+                    np.concatenate((zeros, ones), axis=0),
+                    {"sampler": "frequency"},
+                )
+
+        result = fit_maximum_likelihood(
+            CRAM4x4(),
+            enumerate_solutions(),
+            FrequencySampler(),
+            MLTrainingConfig(
+                steps=1,
+                negative_samples=4,
+                learning_rate=0.01,
+                l2=0.0,
+            ),
+        )
+        metric = result.history[0]
+        self.assertEqual(metric["negative_samples_requested_minimum"], 4)
+        self.assertEqual(metric["negative_samples_used"], 8)
+        self.assertAlmostEqual(metric["unary_moment_mae"], 0.25)
 
     def test_kaiwu_backend_is_lazy_and_missing_credentials_are_clear(self):
         backend = KaiwuBackend()

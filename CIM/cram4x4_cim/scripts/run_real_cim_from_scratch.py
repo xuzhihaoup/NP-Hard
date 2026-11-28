@@ -2,8 +2,10 @@
 """Train from zero with a fail-closed real-Kaiwu CIM negative phase.
 
 Every negative categorical state in this run must originate from a returned
-Kaiwu CIM candidate.  The script never imports a Gibbs/SA sampler, never loads a
-software-trained model, and never falls back when a remote task fails.
+Kaiwu CIM candidate.  Every valid returned row from every packed block is kept
+with multiplicity; no best-of-N selection, sorting, de-duplication, or tail
+truncation is allowed.  The script never imports a Gibbs/SA sampler, never loads
+a software-trained model, and never falls back when a remote task fails.
 """
 
 from __future__ import annotations
@@ -66,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("outputs/train-cim-real-from-scratch-1000"),
+        default=Path("outputs/train-cim-real-from-scratch-1000-allrows"),
     )
     parser.add_argument("--resume", type=Path)
     parser.add_argument(
@@ -79,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cim-task-mode", choices=("sampling", "optimization"), default="sampling"
     )
-    parser.add_argument("--cim-sample-number", type=int, default=10)
+    parser.add_argument("--cim-sample-number", type=int, default=2000)
     parser.add_argument("--kaiwu-project-no")
     parser.add_argument("--max-remote-tasks", type=int, default=90)
     parser.add_argument("--maximum-submission-factor", type=int, default=4)
@@ -106,6 +108,10 @@ def main() -> int:
         parser.error("pass --confirm-remote after reviewing the explicit task budget")
     if args.steps < 1 or args.negative_samples < 1:
         parser.error("steps and negative-samples must be positive")
+    if args.cim_task_mode != "sampling":
+        parser.error("all-returned negative statistics require --cim-task-mode sampling")
+    if not 10 <= args.cim_sample_number <= 2000:
+        parser.error("cim-sample-number must be in [10, 2000]")
     if (
         args.max_remote_tasks < 1
         or args.maximum_submission_factor < 1
@@ -122,7 +128,7 @@ def main() -> int:
 
     if resume_payload is None:
         run_id = args.run_id or (
-            "purecim1000_"
+            "purecimallrows1000_"
             + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ_")
             + secrets.token_hex(4)
         )
@@ -153,12 +159,11 @@ def main() -> int:
         completed_steps = int(resume_payload["step"]) + 1
         tasks_already_used = int(resume_payload.get("remote_tasks_used", 0))
     remaining_steps = max(0, args.steps - completed_steps)
+    candidates_per_task = blocks_per_task * args.cim_sample_number
     minimum_remaining_tasks = remaining_steps * math.ceil(
-        args.negative_samples / blocks_per_task
+        args.negative_samples / candidates_per_task
     )
-    maximum_remaining_tasks = remaining_steps * math.ceil(
-        args.negative_samples * args.maximum_submission_factor / blocks_per_task
-    )
+    maximum_remaining_tasks = remaining_steps * args.maximum_submission_factor
     if tasks_already_used + minimum_remaining_tasks > args.max_remote_tasks:
         parser.error(
             "minimum remaining task count plus prior tasks exceeds --max-remote-tasks: "
@@ -185,6 +190,7 @@ def main() -> int:
         max_physical_spins=args.cim_max_spins,
         requested_device_profile=f"spqc-{args.cim_max_spins}",
         task_mode=args.cim_task_mode,
+        candidate_policy="all_returned",
         fill_device_capacity=True,
         maximum_submission_factor=args.maximum_submission_factor,
         maximum_remote_tasks=args.max_remote_tasks,
@@ -208,7 +214,9 @@ def main() -> int:
         "initial_parameter_sha256": initial_hash,
         "positive_dataset": "all-288-valid-4x4-solutions",
         "positive_dataset_sha256": positive_hash,
-        "negative_phase": "kaiwu-real-cim-factor-perturb-and-map-only",
+        "negative_phase": "kaiwu-real-cim-factor-perturbed-all-returned-rows",
+        "candidate_policy": "all_returned",
+        "cim_sample_number": args.cim_sample_number,
         "software_negative_samples": 0,
         "post_cim_gibbs_sweeps": 0,
         "post_cim_local_moves": 0,
@@ -240,7 +248,7 @@ def main() -> int:
         config,
         checkpoint_dir=output / "checkpoints",
         resume_checkpoint=args.resume,
-        required_negative_evidence="real-cim",
+        required_negative_evidence="real-cim-all-returned",
         run_metadata=lineage,
     )
     checkpoint, report = save_training_run(

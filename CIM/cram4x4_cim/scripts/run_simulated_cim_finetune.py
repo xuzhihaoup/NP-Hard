@@ -53,6 +53,8 @@ def main() -> int:
         unary_scale=0.2,
         pairwise_scale=0.9,
         inner_sample_number=10,
+        candidate_policy="all_returned",
+        fill_device_capacity=True,
         maximum_submission_factor=3,
         maximum_remote_tasks=max(128, args.steps * args.negative_samples),
         task_prefix="cram4x4_sim_finetune",
@@ -79,7 +81,7 @@ def main() -> int:
         model,
         config,
         result,
-        sampler_name="cim-simulator-perturb-and-map-finetune",
+        sampler_name="cim-simulator-factor-perturbed-all-returned-finetune",
     )
     print(
         {

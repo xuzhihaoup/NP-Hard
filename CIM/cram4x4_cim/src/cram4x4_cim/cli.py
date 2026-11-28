@@ -164,8 +164,15 @@ def _sampler_from_args(args: argparse.Namespace):
         )
     if args.cim_max_spins not in (550, 1000):
         raise ValueError("--cim-max-spins must be 550 or 1000")
+    if args.cim_task_mode != "sampling":
+        raise ValueError("all-returned negative statistics require Sampling mode")
+    if not 10 <= args.cim_sample_number <= 2000:
+        raise ValueError("--cim-sample-number must be in [10, 2000]")
     blocks_per_task = args.cim_max_spins // 65
-    minimum_tasks = args.steps * math.ceil(args.negative_samples / blocks_per_task)
+    candidates_per_task = blocks_per_task * args.cim_sample_number
+    minimum_tasks = args.steps * math.ceil(
+        args.negative_samples / candidates_per_task
+    )
     if minimum_tasks > args.max_remote_tasks:
         raise ValueError(
             f"requested run needs at least {minimum_tasks} remote tasks, exceeding "
@@ -187,6 +194,8 @@ def _sampler_from_args(args: argparse.Namespace):
         max_physical_spins=args.cim_max_spins,
         requested_device_profile=f"spqc-{args.cim_max_spins}",
         task_mode=args.cim_task_mode,
+        candidate_policy="all_returned",
+        fill_device_capacity=True,
         maximum_submission_factor=args.maximum_submission_factor,
         maximum_remote_tasks=args.max_remote_tasks,
         maximum_quantization_resamples=args.maximum_quantization_resamples,
@@ -399,7 +408,10 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--matrix-scale", type=float, default=16.0)
     verify.set_defaults(function=command_verify_mapping)
 
-    train = subcommands.add_parser("train", help="train with Gibbs or Kaiwu perturb-and-MAP negative phase")
+    train = subcommands.add_parser(
+        "train",
+        help="train with Gibbs or Kaiwu factor-perturbed all-returned negative phase",
+    )
     train.add_argument("--sampler", choices=("gibbs", "kaiwu-perturb"), default="gibbs")
     train.add_argument("--output", default="outputs/train-gibbs")
     train.add_argument("--steps", type=int, default=20)
@@ -418,7 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--matrix-scale", type=float, default=32.0)
     train.add_argument("--unary-scale", type=float, default=0.2)
     train.add_argument("--pairwise-scale", type=float, default=0.9)
-    train.add_argument("--cim-sample-number", type=int, default=10)
+    train.add_argument("--cim-sample-number", type=int, default=2000)
     train.add_argument("--cim-max-spins", type=int, choices=(550, 1000), default=550)
     train.add_argument(
         "--cim-task-mode", choices=("sampling", "optimization"), default="sampling"

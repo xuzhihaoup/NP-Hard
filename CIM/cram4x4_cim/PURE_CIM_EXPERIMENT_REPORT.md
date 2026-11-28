@@ -1,5 +1,12 @@
 # 4×4 CRAM 从零训练与纯真实 CIM 推理实验报告
 
+> **历史口径警告：** 本报告记录的是 2026-11-28 已完成的旧
+> `blockwise-min` 训练。该运行对每个扰动 block 的 10 条 CIM 返回行只保留整数
+> 能量最低的一条，再从这些 winner 中每步取 60 条更新参数；它**没有**统计全部
+> Sampling 返回频率。当前训练实现已改为 `all_returned`：每个 block 的每条合法
+> 返回行（包括重复状态）都进入负相统计，默认 `sample_number=2000`。旧 checkpoint、
+> 数值和下方训练轨迹不能解释为新口径结果；新口径必须重新训练并另行报告。
+
 **实验日期：** 2026-11-28  
 **任务：** 4×4 标准数独（4 行、4 列、4 个 2×2 宫）  
 **训练主运行：** `purecim1000_main_20261128a`  
@@ -18,7 +25,7 @@ step 的负相候选全部来自 `kaiwu.cim.CIMOptimizer.solve` 的新返回结�
 |---|---:|
 | 从零真实 CIM 负相训练 | 20 steps |
 | 真实 CIM 训练任务 | 85 |
-| 接受的负相状态 | 1,200 |
+| 进入更新的 blockwise-min winner | 1,200 |
 | 提交的 factor perturbations | 1,275 |
 | one-hot 合法候选 | 1,249 / 1,275（97.96%） |
 | 每步负相唯一状态 | 60 / 60 |
@@ -63,7 +70,7 @@ clues 条件下能否找回终盘，不是“未见终盘泛化”。
 | 正负相矩、梯度、Adam 更新 `K/B` | CPU | 允许 |
 | Sudoku validator | CPU，仅作实验后诊断 | 不参与训练/候选选择 |
 
-训练负相使用 factor perturb-and-MAP。它对 Ising 的 unary 与 pair factors 施加 Gumbel
+这次历史训练负相使用 factor perturb-and-MAP。它对 Ising 的 unary 与 pair factors 施加 Gumbel
 扰动，再让 CIM 求每个扰动问题的低能量解。由于不是为每个完整状态独立添加
 Gumbel，且硬件返回也不等同于精确数学 MAP，这是一种**近似、有偏的 Boltzmann
 负相**。所以“候选全部来自真实 CIM”不能写成“获得了精确 Boltzmann 样本”。
@@ -431,8 +438,8 @@ scale=24 时步长降为 `1/24≈0.04167`，四题实测最大误差降到 0.020
 ```
 
 这是一条纯真实 CIM 候选生成的**条件 MAP 推理**方案，不再将 factor perturbation
-解释为必要的推理组件。factor perturb-and-MAP 保留在训练负相中，用于生成具有多样性
-的近似模型样本。
+解释为必要的推理组件。factor perturb-and-MAP 只描述本报告中的旧训练；后续训练
+改为保留每个 perturbation block 的全部合法 Sampling 返回行并按重复频次统计。
 
 ## 11. 复现命令
 
@@ -441,6 +448,10 @@ Markdown 或 checkpoint。若本机代理干扰 Kaiwu 许可下载，只对当�
 代理环境变量。
 
 ### 11.1 从零真实 CIM 负相训练
+
+下面命令记录的是旧 `blockwise-min` 运行参数，只能配合旧 commit/旧 checkpoint
+解释，不能复现当前 `all_returned` 训练语义。当前脚本默认
+`--cim-sample-number 2000`，且不会再从每个 block 中挑最低能量行。
 
 ```bash
 PYTHONPATH=src python scripts/run_real_cim_from_scratch.py \
