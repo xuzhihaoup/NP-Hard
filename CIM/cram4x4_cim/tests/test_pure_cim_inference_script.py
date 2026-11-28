@@ -34,6 +34,7 @@ def _task_diagnostics(
     block_count: int = 9,
     requested_samples: int = 2,
     cumulative_tasks: int = 1,
+    candidate_policy: str = "blockwise_map",
 ) -> dict:
     matrix_hash = matrix_hash or _sha("a")
     result_hash = result_hash or _sha("b")
@@ -62,8 +63,12 @@ def _task_diagnostics(
         "elapsed_seconds": 1.25,
         "capacity_over_550_verified_by_result": submitted_spins > 550,
     }
-    return {
-        "sampler": "kaiwu_factor_perturb_and_map",
+    diagnostics = {
+        "sampler": (
+            "kaiwu_factor_perturbed_sampling"
+            if candidate_policy == "all_returned"
+            else "kaiwu_factor_perturb_and_map"
+        ),
         "evidence": "real-cim",
         "hardware_generated": True,
         "approximate_boltzmann": True,
@@ -93,9 +98,29 @@ def _task_diagnostics(
         "maximum_quantization_error": 0.01,
         "unique_states": requested_samples,
     }
+    if candidate_policy == "all_returned":
+        candidate_count = 10 * block_count
+        valid_count = candidate_count - 2
+        diagnostics.update(
+            {
+                "candidate_policy": "all_returned",
+                "all_returned_samples_used": True,
+                "returned_rows_per_task": [10],
+                "candidate_states_before_onehot": candidate_count,
+                "onehot_valid_candidates": valid_count,
+                "onehot_invalid_candidates": 2,
+                "discarded_valid_candidates": 0,
+                "returned_samples": valid_count,
+                "onehot_valid_rate": valid_count / candidate_count,
+                "unique_states": valid_count - 1,
+            }
+        )
+    return diagnostics
 
 
-def _training_payload(*, steps: int = 1, over_550: bool = True) -> dict:
+def _training_payload(
+    *, steps: int = 1, over_550: bool = True, all_returned: bool = False
+) -> dict:
     history = []
     hexadecimal = "0123456789abcdef"
     for step in range(steps):
@@ -107,11 +132,21 @@ def _training_payload(*, steps: int = 1, over_550: bool = True) -> dict:
             platform_id=f"platform-{step}",
             block_count=block_count,
             cumulative_tasks=step + 1,
+            candidate_policy="all_returned" if all_returned else "blockwise_map",
         )
+        samples_used = int(sampler.get("returned_samples", 2))
         history.append(
             {
                 "step": step,
-                "negative_unique_states": 2,
+                "negative_unique_states": min(samples_used, sampler["unique_states"]),
+                **(
+                    {
+                        "negative_samples_requested_minimum": 2,
+                        "negative_samples_used": samples_used,
+                    }
+                    if all_returned
+                    else {}
+                ),
                 "sampler": sampler,
             }
         )
@@ -127,7 +162,16 @@ def _training_payload(*, steps: int = 1, over_550: bool = True) -> dict:
             "provenance": "real-cim-from-zero",
             "initialization": "all-zero-K-B-and-Adam",
             "positive_dataset": "all-288-valid-4x4-solutions",
-            "negative_phase": "kaiwu-real-cim-factor-perturb-and-map-only",
+            "negative_phase": (
+                "kaiwu-real-cim-factor-perturbed-all-returned-rows"
+                if all_returned
+                else "kaiwu-real-cim-factor-perturb-and-map-only"
+            ),
+            **(
+                {"candidate_policy": "all_returned", "cim_sample_number": 10}
+                if all_returned
+                else {}
+            ),
             "software_negative_samples": 0,
             "post_cim_gibbs_sweeps": 0,
             "post_cim_local_moves": 0,
@@ -172,6 +216,58 @@ def _candidate_fixture():
 
 
 class PureCIMInferenceScriptTests(unittest.TestCase):
+    def test_all_returned_training_audit_proves_no_valid_row_was_discarded(self):
+        payload = _training_payload(steps=2, all_returned=True)
+        audit = SCRIPT._validate_training_payload(payload)
+        self.assertEqual(audit["candidate_policy"], "all_returned")
+        self.assertTrue(audit["all_valid_returned_rows_used"])
+        self.assertEqual(audit["negative_samples_used"], 176)
+        self.assertEqual(audit["candidate_states_before_onehot"], 180)
+        self.assertTrue(
+            all(step["discarded_valid_candidates"] == 0 for step in audit["step_audit"])
+        )
+        report = {
+            "configuration": {
+                "cim_max_spins": 1000,
+                "onehot_penalty": 4.0,
+                "matrix_scale": 16.0,
+                "unary_scale": 0.2,
+                "pairwise_scale": 0.9,
+                "cim_sample_number": 10,
+                "temperature": 1.0,
+                "selection_policy": "energy_only",
+            },
+            "training_audit": audit,
+            "summary": {
+                "puzzles": 0,
+                "exact_accuracy": 0.0,
+                "valid_rate": 0.0,
+                "candidate_hit_rate": 0.0,
+                "real_cim_tasks": 0,
+                "total_wall_seconds": 0.0,
+                "total_remote_task_seconds": 0.0,
+            },
+            "results": [],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            markdown = Path(temporary) / "REPORT.md"
+            SCRIPT._write_markdown(markdown, report)
+            text = markdown.read_text(encoding="utf-8")
+            self.assertIn("`all_returned`", text)
+            self.assertIn("所有合法返回行保留审计：`PASS`", text)
+
+        for field, value in (
+            ("discarded_valid_candidates", 1),
+            ("returned_samples", 87),
+            ("candidate_states_before_onehot", 89),
+            ("all_returned_samples_used", False),
+        ):
+            bad = copy.deepcopy(payload)
+            bad["history"][0]["sampler"][field] = value
+            with self.subTest(field=field):
+                with self.assertRaises(RuntimeError):
+                    SCRIPT._validate_training_payload(bad)
+
     def test_training_history_strict_audit_and_absent_legacy_fallback_field(self):
         payload = _training_payload(steps=2)
         audit = SCRIPT._validate_training_payload(payload)

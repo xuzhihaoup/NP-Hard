@@ -501,6 +501,7 @@ class KaiwuPerturbAndMapSampler:
         )
         returned_rows_per_task: list[int] = []
         candidate_states_before_onehot = 0
+        per_block_sampling: list[dict[str, Any]] = []
 
         while len(accepted) < n_samples and submitted < limit:
             if self.fill_device_capacity:
@@ -581,7 +582,70 @@ class KaiwuPerturbAndMapSampler:
                     raise RuntimeError("Kaiwu backend audit record does not match request")
                 backend_task_records.append(dict(record))
             if self.candidate_policy == "all_returned":
-                retained_raw = collect_blockwise_samples(normalized_raw, slices)
+                retained_blocks: list[np.ndarray] = []
+                for block_in_task, (integer_block, location) in enumerate(
+                    zip(integer_blocks, slices)
+                ):
+                    block_raw = normalized_raw[:, location]
+                    block_logical = decode_reference_spin(block_raw)
+                    block_binary = spins_to_binary(block_logical)
+                    block_valid = onehot_valid_mask(
+                        block_binary, energy.n_variables, energy.n_values
+                    )
+                    block_decoded = decode_onehot(
+                        block_binary[block_valid],
+                        energy.n_variables,
+                        energy.n_values,
+                    )
+                    block_energies = np.asarray(
+                        matrix_energy(block_raw, integer_block), dtype=np.float64
+                    )
+                    minimum_energy = float(block_energies.min())
+                    if len(block_decoded):
+                        _, multiplicities = np.unique(
+                            block_decoded, axis=0, return_counts=True
+                        )
+                        unique_valid = int(len(multiplicities))
+                        maximum_frequency = float(multiplicities.max() / len(block_decoded))
+                        frequency_effective_states = float(
+                            len(block_decoded) ** 2
+                            / np.square(multiplicities.astype(np.float64)).sum()
+                        )
+                    else:
+                        unique_valid = 0
+                        maximum_frequency = 0.0
+                        frequency_effective_states = 0.0
+                    per_block_sampling.append(
+                        {
+                            "task_index": shard,
+                            "block_in_task": block_in_task,
+                            "returned_rows": int(len(block_raw)),
+                            "onehot_valid": int(block_valid.sum()),
+                            "onehot_invalid": int((~block_valid).sum()),
+                            "onehot_valid_rate": float(block_valid.mean()),
+                            "unique_valid_states": unique_valid,
+                            "duplicate_rate": float(
+                                1.0 - unique_valid / len(block_decoded)
+                                if len(block_decoded)
+                                else 0.0
+                            ),
+                            "maximum_state_frequency": maximum_frequency,
+                            "frequency_effective_states": frequency_effective_states,
+                            "integer_energy_minimum": minimum_energy,
+                            "integer_energy_mean": float(block_energies.mean()),
+                            "integer_energy_standard_deviation": float(
+                                block_energies.std()
+                            ),
+                            "minimum_energy_hit_rate": float(
+                                np.mean(block_energies == minimum_energy)
+                            ),
+                            "unique_integer_energies": int(
+                                len(np.unique(block_energies))
+                            ),
+                        }
+                    )
+                    retained_blocks.append(block_raw)
+                retained_raw = np.concatenate(retained_blocks, axis=0)
             else:
                 retained_raw = select_blockwise_map(
                     normalized_raw, integer_blocks, slices, rng=rng
@@ -642,6 +706,8 @@ class KaiwuPerturbAndMapSampler:
             "submitted_perturbations": submitted,
             "returned_rows_per_task": returned_rows_per_task,
             "candidate_states_before_onehot": candidate_states_before_onehot,
+            "independent_factor_perturbations": submitted,
+            "per_block_sampling": per_block_sampling,
             "onehot_valid_candidates": len(accepted),
             "onehot_invalid_candidates": candidate_states_before_onehot - len(accepted),
             "discarded_valid_candidates": (

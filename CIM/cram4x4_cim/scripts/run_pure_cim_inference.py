@@ -152,6 +152,7 @@ def _validate_task_diagnostics(
     expected_blocks_per_task: int,
     previous_cumulative_tasks: int,
     registry: dict[str, set[str]],
+    expected_candidate_policy: str = "blockwise_map",
 ) -> dict[str, Any]:
     """Fail closed unless every state has aligned real-Kaiwu task evidence."""
 
@@ -159,8 +160,17 @@ def _validate_task_diagnostics(
         raise RuntimeError("sampler evidence is not 'real-cim'")
     if diagnostics.get("hardware_generated") is not True:
         raise RuntimeError("sampler output is not marked hardware-generated")
-    if diagnostics.get("sampler") != "kaiwu_factor_perturb_and_map":
-        raise RuntimeError("unexpected inference sampler")
+    sampler_name = diagnostics.get("sampler")
+    sampler_policy = {
+        "kaiwu_factor_perturb_and_map": "blockwise_map",
+        "kaiwu_factor_perturbed_sampling": "all_returned",
+    }.get(sampler_name)
+    if sampler_policy is None:
+        raise RuntimeError("unexpected CIM sampler")
+    if expected_candidate_policy not in {"blockwise_map", "all_returned"}:
+        raise RuntimeError("auditor received an unknown candidate policy")
+    if sampler_policy != expected_candidate_policy:
+        raise RuntimeError("CIM candidate policy differs from the reviewed configuration")
     if diagnostics.get("task_mode") != "sampling":
         raise RuntimeError("pure-CIM inference requires Kaiwu Sampling mode")
     if diagnostics.get("requested_device_profile") != expected_profile:
@@ -192,13 +202,11 @@ def _validate_task_diagnostics(
     submitted = int(diagnostics.get("submitted_perturbations", -1))
     if requested_samples != expected_requested_samples:
         raise RuntimeError("sampler requested_samples differs from experiment config")
-    if submitted < requested_samples:
-        raise RuntimeError("fewer perturbations were submitted than samples requested")
+    if submitted < 1:
+        raise RuntimeError("no perturbation block was submitted")
     valid_rate = float(diagnostics.get("onehot_valid_rate", float("nan")))
     if not np.isfinite(valid_rate) or not 0.0 < valid_rate <= 1.0:
         raise RuntimeError("onehot_valid_rate must be finite and in (0, 1]")
-    if valid_rate * submitted + 1e-9 < requested_samples:
-        raise RuntimeError("task journal cannot account for all accepted samples")
 
     physical_spins = int(diagnostics.get("physical_spins_per_block", -1))
     logical_spins = int(diagnostics.get("logical_spins_per_block", -1))
@@ -242,6 +250,7 @@ def _validate_task_diagnostics(
 
     platform_ids: list[str] = []
     capacity_over_550 = False
+    returned_rows: list[int] = []
     for shard, (task_name, matrix_hash, result_hash, block_count, record) in enumerate(
         zip(task_names, matrix_hashes, result_hashes, block_counts, records)
     ):
@@ -292,6 +301,7 @@ def _validate_task_diagnostics(
         inner_samples = int(match.group("samples"))
         if not 10 <= inner_samples <= 2000 or int(shape[0]) != inner_samples:
             raise RuntimeError("task-name Sampling count differs from returned rows")
+        returned_rows.append(int(shape[0]))
         ids = record.get("platform_task_ids_from_checkpoint")
         if not isinstance(ids, list) or not ids:
             raise RuntimeError("Kaiwu task record has no platform task id")
@@ -314,11 +324,79 @@ def _validate_task_diagnostics(
         for platform_id in ids:
             _register_unique(registry, "platform_task_ids", platform_id)
 
+    reported_rows = diagnostics.get("returned_rows_per_task")
+    if reported_rows is not None:
+        try:
+            normalized_rows = [int(value) for value in reported_rows]
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("returned_rows_per_task must contain integers") from error
+        if normalized_rows != returned_rows:
+            raise RuntimeError("returned_rows_per_task differs from the Kaiwu task journal")
+
+    if sampler_policy == "all_returned":
+        if diagnostics.get("candidate_policy") != "all_returned":
+            raise RuntimeError("all-returned sampler lacks its candidate-policy attestation")
+        if diagnostics.get("all_returned_samples_used") is not True:
+            raise RuntimeError("all-returned sampler did not attest complete row retention")
+        candidate_count = int(diagnostics.get("candidate_states_before_onehot", -1))
+        expected_candidates = sum(
+            rows * blocks for rows, blocks in zip(returned_rows, block_counts)
+        )
+        if candidate_count != expected_candidates:
+            raise RuntimeError(
+                "candidate count is not rows * blocks for every Kaiwu return"
+            )
+        valid_candidates = int(diagnostics.get("onehot_valid_candidates", -1))
+        invalid_candidates = int(diagnostics.get("onehot_invalid_candidates", -1))
+        returned_samples = int(diagnostics.get("returned_samples", -1))
+        discarded_valid = int(diagnostics.get("discarded_valid_candidates", -1))
+        if valid_candidates < requested_samples:
+            raise RuntimeError("too few valid returned rows for the requested minimum")
+        if valid_candidates + invalid_candidates != candidate_count:
+            raise RuntimeError("valid/invalid one-hot counts do not conserve returned rows")
+        if returned_samples != valid_candidates:
+            raise RuntimeError("not every valid returned row entered the negative batch")
+        if discarded_valid != 0:
+            raise RuntimeError("a valid returned row was discarded")
+        if not math.isclose(
+            valid_rate,
+            valid_candidates / candidate_count,
+            abs_tol=1e-12,
+            rel_tol=1e-12,
+        ):
+            raise RuntimeError("onehot_valid_rate disagrees with candidate counts")
+        samples_used = returned_samples
+    else:
+        if diagnostics.get("candidate_policy") not in (None, "blockwise_map"):
+            raise RuntimeError("historical MAP sampler records an incompatible policy")
+        if submitted < requested_samples:
+            raise RuntimeError("fewer perturbations were submitted than samples requested")
+        valid_count_float = valid_rate * submitted
+        valid_candidates = int(round(valid_count_float))
+        if not math.isclose(valid_count_float, valid_candidates, abs_tol=1e-8):
+            raise RuntimeError("onehot_valid_rate does not encode an integer MAP count")
+        if valid_candidates < requested_samples:
+            raise RuntimeError("task journal cannot account for all accepted MAP samples")
+        samples_used = int(diagnostics.get("returned_samples", requested_samples))
+        if samples_used != requested_samples:
+            raise RuntimeError("blockwise-MAP sampler did not return the requested sample count")
+        candidate_count = submitted
+        discarded_valid = valid_candidates - samples_used
+
     return {
         "tasks": len(task_names),
         "platform_task_ids": platform_ids,
         "capacity_over_550": capacity_over_550,
         "submitted_perturbations": submitted,
+        "returned_rows_per_task": returned_rows,
+        "candidate_policy": sampler_policy,
+        "candidate_states_before_onehot": candidate_count,
+        "onehot_valid_candidates": valid_candidates,
+        "negative_samples_used": samples_used,
+        "discarded_valid_candidates": discarded_valid,
+        "all_valid_returned_rows_used": (
+            sampler_policy == "all_returned" and discarded_valid == 0
+        ),
     }
 
 
@@ -332,7 +410,6 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "provenance": "real-cim-from-zero",
         "initialization": "all-zero-K-B-and-Adam",
         "positive_dataset": "all-288-valid-4x4-solutions",
-        "negative_phase": "kaiwu-real-cim-factor-perturb-and-map-only",
         "software_negative_samples": 0,
         "post_cim_gibbs_sweeps": 0,
         "post_cim_local_moves": 0,
@@ -345,6 +422,20 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 f"checkpoint lineage mismatch for {key!r}: "
                 f"expected {expected!r}, got {metadata.get(key)!r}"
             )
+    negative_phase = metadata.get("negative_phase")
+    if negative_phase == "kaiwu-real-cim-factor-perturb-and-map-only":
+        training_candidate_policy = "blockwise_map"
+        if metadata.get("candidate_policy") not in (None, "blockwise_map"):
+            raise RuntimeError("historical training has inconsistent candidate_policy")
+    elif negative_phase == "kaiwu-real-cim-factor-perturbed-all-returned-rows":
+        training_candidate_policy = "all_returned"
+        if metadata.get("candidate_policy") != "all_returned":
+            raise RuntimeError("all-returned training lacks lineage candidate_policy")
+        sample_number = int(metadata.get("cim_sample_number", -1))
+        if not 10 <= sample_number <= 2000:
+            raise RuntimeError("all-returned lineage has an invalid CIM sample number")
+    else:
+        raise RuntimeError("checkpoint records an unknown negative-phase policy")
     if payload.get("sampler") != "kaiwu-real-cim-only-from-zero":
         raise RuntimeError("checkpoint sampler is not the pure from-zero CIM path")
     config = payload.get("config")
@@ -363,6 +454,9 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("training config has an invalid temperature")
 
     training_tasks = 0
+    training_perturbations = 0
+    training_samples_used = 0
+    training_candidates = 0
     registry = _new_evidence_registry()
     step_audit: list[dict[str, Any]] = []
     expected_profile = str(metadata.get("requested_device_profile"))
@@ -395,8 +489,14 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
             expected_blocks_per_task=expected_blocks_per_task,
             previous_cumulative_tasks=training_tasks,
             registry=registry,
+            expected_candidate_policy=training_candidate_policy,
         )
+        if training_candidate_policy == "all_returned" and any(
+            rows != sample_number for rows in task_audit["returned_rows_per_task"]
+        ):
+            raise RuntimeError("Kaiwu returned-row count differs from training lineage")
         training_tasks += task_audit["tasks"]
+        training_perturbations += task_audit["submitted_perturbations"]
         capacity_over_550 |= task_audit["capacity_over_550"]
         current_sampler_config = {
             key: sampler.get(key)
@@ -414,9 +514,19 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
             invariant_sampler_config = current_sampler_config
         elif current_sampler_config != invariant_sampler_config:
             raise RuntimeError("training sampler configuration changed between steps")
+        samples_used = int(metric.get("negative_samples_used", negative_samples))
+        if samples_used != task_audit["negative_samples_used"]:
+            raise RuntimeError("training metric and sampler disagree on samples used")
+        requested_minimum = int(
+            metric.get("negative_samples_requested_minimum", negative_samples)
+        )
+        if requested_minimum != negative_samples or samples_used < negative_samples:
+            raise RuntimeError("training negative-batch size is inconsistent")
         unique_states = int(metric.get("negative_unique_states", -1))
-        if not 1 <= unique_states <= negative_samples:
+        if not 1 <= unique_states <= samples_used:
             raise RuntimeError("training negative unique-state count is inconsistent")
+        training_samples_used += samples_used
+        training_candidates += task_audit["candidate_states_before_onehot"]
         step_audit.append(
             {
                 "step": expected_step,
@@ -425,6 +535,19 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 "platform_task_ids": task_audit["platform_task_ids"],
                 "post_cim_gibbs_sweeps": sampler["post_cim_gibbs_sweeps"],
                 "post_cim_local_moves": sampler["post_cim_local_moves"],
+                "candidate_policy": task_audit["candidate_policy"],
+                "requested_negative_samples_minimum": negative_samples,
+                "negative_samples_used": samples_used,
+                "candidate_states_before_onehot": task_audit[
+                    "candidate_states_before_onehot"
+                ],
+                "onehot_valid_candidates": task_audit["onehot_valid_candidates"],
+                "discarded_valid_candidates": task_audit[
+                    "discarded_valid_candidates"
+                ],
+                "all_valid_returned_rows_used": task_audit[
+                    "all_valid_returned_rows_used"
+                ],
             }
         )
     if not capacity_over_550:
@@ -433,6 +556,8 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "passed": True,
         "provenance": metadata["provenance"],
         "run_id": metadata.get("run_id"),
+        "negative_phase": negative_phase,
+        "candidate_policy": training_candidate_policy,
         "steps": len(history),
         "real_cim_tasks": training_tasks,
         "verified_submission_above_550_spins": True,
@@ -447,6 +572,15 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "post_cim_gibbs_sweeps": 0,
         "post_cim_local_moves": 0,
         "fallback_backend": None,
+        "requested_negative_samples_minimum_per_step": negative_samples,
+        "independent_factor_perturbation_blocks": training_perturbations,
+        "negative_samples_used": training_samples_used,
+        "candidate_states_before_onehot": training_candidates,
+        "sampling_rows_across_perturbation_blocks": training_candidates,
+        "all_valid_returned_rows_used": (
+            training_candidate_policy == "all_returned"
+            and all(item["all_valid_returned_rows_used"] for item in step_audit)
+        ),
         "step_audit": step_audit,
     }
 
@@ -828,6 +962,20 @@ def _write_markdown(path: Path, report: dict[str, Any]) -> None:
     config = report["configuration"]
     summary = report["summary"]
     training = report["training_audit"]
+    if training.get("candidate_policy") == "all_returned":
+        retention_line = (
+            "- 训练负相：`all_returned`；请求下限/实际进入更新："
+            f"`{training['requested_negative_samples_minimum_per_step']}` 每步 / "
+            f"`{training['negative_samples_used']}` 总计；所有合法返回行保留审计："
+            f"`{'PASS' if training.get('all_valid_returned_rows_used') else 'FAIL'}`；"
+            "独立扰动 block / block-row 候选："
+            f"`{training['independent_factor_perturbation_blocks']}` / "
+            f"`{training['sampling_rows_across_perturbation_blocks']}`"
+        )
+    else:
+        retention_line = (
+            "- 训练负相：历史 `blockwise_map`；每个扰动 block 只保留一个 MAP 候选"
+        )
     lines = [
         "# 4×4 CRAM 纯真实 CIM 推理实验",
         "",
@@ -838,6 +986,7 @@ def _write_markdown(path: Path, report: dict[str, Any]) -> None:
         "",
         f"- 训练谱系验证：`PASS`（`{training['provenance']}`）",
         f"- 训练步数 / 训练真机任务：`{training['steps']}` / `{training['real_cim_tasks']}`",
+        retention_line,
         "- 软件负相、后处理 Gibbs、局部搜索、fallback：`0 / 0 / 0 / None`",
         f"- 推理后端：`KaiwuBackend`（exact type），模式：`Sampling`",
         f"- max spins / penalty / matrix scale：`{config['cim_max_spins']}` / "
@@ -881,7 +1030,9 @@ def _write_markdown(path: Path, report: dict[str, Any]) -> None:
         "Kaiwu task name、平台 task id、提交/返回形状与逐任务时间；`results.csv` 是扁平摘要。",
         "",
         "> 边界：训练正相包含全部 288 个合法 4×4 终局，因此这里衡量的是条件推理，",
-        "> 不是对未见终局的泛化。factor perturb-and-MAP 是近似 Boltzmann 采样。",
+        "> 不是对未见终局的泛化。训练 checkpoint 可能使用全返回行频率；本推理阶段仍按",
+        "> factor perturb-and-MAP 生成固定数量候选，并仅按学得能量选择最终输出。一个",
+        "> 扰动 block 内的多条 Sampling 行共享同一扰动，不能当作同等数量的独立扰动。",
         "",
     ]
     path.write_text("\n".join(lines), encoding="utf-8")

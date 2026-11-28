@@ -144,6 +144,14 @@ class SamplingAndTrainingTests(unittest.TestCase):
         self.assertEqual(batch.diagnostics["discarded_valid_candidates"], 0)
         self.assertEqual(batch.diagnostics["returned_samples"], 3)
         self.assertTrue(batch.diagnostics["all_returned_samples_used"])
+        self.assertEqual(batch.diagnostics["independent_factor_perturbations"], 1)
+        block = batch.diagnostics["per_block_sampling"]
+        self.assertEqual(len(block), 1)
+        self.assertEqual(block[0]["returned_rows"], 3)
+        self.assertEqual(block[0]["onehot_valid"], 3)
+        self.assertEqual(block[0]["unique_valid_states"], 2)
+        self.assertAlmostEqual(block[0]["duplicate_rate"], 1.0 / 3.0)
+        self.assertAlmostEqual(block[0]["maximum_state_frequency"], 2.0 / 3.0)
 
     def test_training_uses_an_oversized_negative_batch_without_truncation(self):
         class FrequencySampler:

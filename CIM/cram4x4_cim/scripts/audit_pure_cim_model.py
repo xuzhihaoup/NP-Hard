@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline, fail-closed audit of a completed pure-CIM 4x4 CRAM model.
 
-The script accepts only the final 20-step ``real-cim-from-zero`` checkpoint.
+The script accepts completed ``real-cim-from-zero`` checkpoints from both the
+historical blockwise-MAP path and the all-returned Sampling-frequency path.
 It validates the complete historical Kaiwu task journal, then computes model
 and encoding diagnostics locally.  It deliberately imports no simulator,
 Gibbs sampler, focused search, inference backend, or remote SDK integration.
@@ -137,14 +138,13 @@ def _validate_lineage_and_training(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate every lineage field and every recorded hardware task."""
 
-    _require(expected_steps == 20, "this final-model auditor requires exactly 20 steps")
+    _require(expected_steps > 0, "expected_steps must be positive")
     metadata = payload.get("run_metadata")
     _require(isinstance(metadata, dict), "checkpoint has no run_metadata lineage")
     required_lineage = {
         "provenance": "real-cim-from-zero",
         "initialization": "all-zero-K-B-and-Adam",
         "positive_dataset": "all-288-valid-4x4-solutions",
-        "negative_phase": "kaiwu-real-cim-factor-perturb-and-map-only",
         "software_negative_samples": 0,
         "post_cim_gibbs_sweeps": 0,
         "post_cim_local_moves": 0,
@@ -162,6 +162,26 @@ def _validate_lineage_and_training(
             metadata.get(key) == expected,
             f"lineage mismatch for {key!r}: expected {expected!r}, got {metadata.get(key)!r}",
         )
+    negative_phase = metadata.get("negative_phase")
+    if negative_phase == "kaiwu-real-cim-factor-perturb-and-map-only":
+        candidate_policy = "blockwise_map"
+        _require(
+            metadata.get("candidate_policy") in (None, "blockwise_map"),
+            "historical lineage has inconsistent candidate_policy",
+        )
+    elif negative_phase == "kaiwu-real-cim-factor-perturbed-all-returned-rows":
+        candidate_policy = "all_returned"
+        _require(
+            metadata.get("candidate_policy") == "all_returned",
+            "all-returned lineage lacks candidate_policy",
+        )
+        cim_sample_number = int(metadata.get("cim_sample_number", -1))
+        _require(
+            10 <= cim_sample_number <= 2000,
+            "all-returned lineage has an invalid cim_sample_number",
+        )
+    else:
+        raise RuntimeError("unknown pure-CIM negative-phase policy")
     run_id = metadata.get("run_id")
     _require(isinstance(run_id, str) and bool(run_id), "lineage has no run_id")
 
@@ -188,8 +208,11 @@ def _validate_lineage_and_training(
     history = payload.get("history")
     _require(isinstance(config, dict), "checkpoint has no training config")
     _require(isinstance(history, list), "checkpoint history is not a list")
-    _require(int(config.get("steps", -1)) == expected_steps, "training config is not 20 steps")
-    _require(len(history) == expected_steps, "training history is not complete through step 19")
+    _require(
+        int(config.get("steps", -1)) == expected_steps,
+        "training config differs from expected_steps",
+    )
+    _require(len(history) == expected_steps, "training history is incomplete")
     negative_samples = int(config.get("negative_samples", -1))
     _require(negative_samples > 0, "negative_samples must be positive")
     for name in (
@@ -219,7 +242,11 @@ def _validate_lineage_and_training(
     step_valid_rates: list[float] = []
     step_audit: list[dict[str, Any]] = []
     submitted_perturbations_total = 0
+    candidate_states_total = 0
     onehot_valid_total = 0
+    onehot_invalid_total = 0
+    negative_samples_used_total = 0
+    discarded_valid_total = 0
     cumulative_tasks = 0
     invariant_sampler_config: dict[str, Any] | None = None
     task_journal_for_hash: list[dict[str, Any]] = []
@@ -239,17 +266,13 @@ def _validate_lineage_and_training(
             "negative_sudoku_valid_rate",
         ):
             _finite_float(metric.get(name), f"history[{expected_step}].{name}")
-        unique_states = int(metric.get("negative_unique_states", -1))
-        _require(1 <= unique_states <= negative_samples, "negative unique-state count is invalid")
         valid_rate = float(metric["negative_sudoku_valid_rate"])
         _require(0.0 <= valid_rate <= 1.0, "negative Sudoku valid rate is outside [0,1]")
-        step_unique.append(unique_states)
         step_valid_rates.append(valid_rate)
 
         sampler = metric.get("sampler")
         _require(isinstance(sampler, dict), f"step {expected_step} has no sampler evidence")
         sampler_required = {
-            "sampler": "kaiwu_factor_perturb_and_map",
             "evidence": "real-cim",
             "hardware_generated": True,
             "approximate_boltzmann": True,
@@ -269,6 +292,15 @@ def _validate_lineage_and_training(
                 sampler.get(key) == expected,
                 f"step {expected_step} sampler mismatch for {key!r}",
             )
+        expected_sampler_name = (
+            "kaiwu_factor_perturbed_sampling"
+            if candidate_policy == "all_returned"
+            else "kaiwu_factor_perturb_and_map"
+        )
+        _require(
+            sampler.get("sampler") == expected_sampler_name,
+            f"step {expected_step} sampler name disagrees with lineage policy",
+        )
         if "fallback_backend" in sampler:
             _require(
                 sampler["fallback_backend"] in (None, "", False),
@@ -279,20 +311,12 @@ def _validate_lineage_and_training(
             f"step {expected_step} requested_samples disagrees with config",
         )
         submitted = int(sampler.get("submitted_perturbations", -1))
-        _require(submitted >= negative_samples, "submitted fewer perturbations than requested")
+        _require(submitted >= 1, "no perturbation block was submitted")
         onehot_rate = _finite_float(
             sampler.get("onehot_valid_rate"),
             f"step {expected_step} onehot_valid_rate",
         )
         _require(0.0 < onehot_rate <= 1.0, "onehot_valid_rate is outside (0,1]")
-        valid_count_float = onehot_rate * submitted
-        valid_count = int(round(valid_count_float))
-        _require(
-            math.isclose(valid_count_float, valid_count, abs_tol=1e-8, rel_tol=0.0),
-            "onehot_valid_rate does not encode an integer candidate count",
-        )
-        _require(valid_count >= negative_samples, "insufficient valid one-hot states for accepted batch")
-
         current_sampler_config = {
             key: sampler.get(key)
             for key in (
@@ -336,6 +360,7 @@ def _validate_lineage_and_training(
         _require(sum(integer_blocks) == submitted, "block counts do not sum to submitted perturbations")
 
         step_platform_ids: list[str] = []
+        step_returned_rows: list[int] = []
         for shard, (task_name, matrix_hash, result_hash, blocks, record) in enumerate(
             zip(task_names, matrix_hashes, result_hashes, integer_blocks, records)
         ):
@@ -391,6 +416,7 @@ def _validate_lineage_and_training(
             task_elapsed.append(elapsed)
             submitted_spin_dimensions.append(submitted_spins)
             returned_rows.append(int(returned_shape[0]))
+            step_returned_rows.append(int(returned_shape[0]))
             matrix_minima.append(int(record.get("matrix_minimum")))
             matrix_maxima.append(int(record.get("matrix_maximum")))
             task_journal_for_hash.append(
@@ -407,6 +433,105 @@ def _validate_lineage_and_training(
                 }
             )
 
+        reported_rows = sampler.get("returned_rows_per_task")
+        if reported_rows is not None:
+            _require(
+                isinstance(reported_rows, list)
+                and [int(value) for value in reported_rows] == step_returned_rows,
+                "returned_rows_per_task differs from the task journal",
+            )
+
+        if candidate_policy == "all_returned":
+            _require(
+                all(rows > 0 for rows in step_returned_rows),
+                "a Kaiwu task returned no Sampling rows",
+            )
+            _require(
+                sampler.get("candidate_policy") == "all_returned",
+                "all-returned sampler lacks candidate_policy",
+            )
+            _require(
+                sampler.get("all_returned_samples_used") is True,
+                "all-returned sampler lacks complete-retention attestation",
+            )
+            candidate_count = int(sampler.get("candidate_states_before_onehot", -1))
+            expected_candidate_count = sum(
+                rows * blocks
+                for rows, blocks in zip(step_returned_rows, integer_blocks)
+            )
+            _require(
+                candidate_count == expected_candidate_count,
+                "candidate count is not rows * blocks for every returned task",
+            )
+            valid_count = int(sampler.get("onehot_valid_candidates", -1))
+            invalid_count = int(sampler.get("onehot_invalid_candidates", -1))
+            samples_used = int(sampler.get("returned_samples", -1))
+            discarded_valid = int(sampler.get("discarded_valid_candidates", -1))
+            _require(
+                valid_count + invalid_count == candidate_count,
+                "valid/invalid counts do not conserve returned candidates",
+            )
+            _require(valid_count >= negative_samples, "insufficient valid returned rows")
+            _require(
+                samples_used == valid_count,
+                "not every valid returned row entered the negative batch",
+            )
+            _require(discarded_valid == 0, "a valid returned row was discarded")
+            _require(
+                math.isclose(
+                    onehot_rate,
+                    valid_count / candidate_count,
+                    abs_tol=1e-12,
+                    rel_tol=1e-12,
+                ),
+                "onehot_valid_rate disagrees with candidate counts",
+            )
+            _require(
+                int(metric.get("negative_samples_requested_minimum", -1))
+                == negative_samples,
+                "metric requested minimum differs from config",
+            )
+            _require(
+                int(metric.get("negative_samples_used", -1)) == samples_used,
+                "metric sample count differs from all-returned sampler",
+            )
+        else:
+            _require(
+                sampler.get("candidate_policy") in (None, "blockwise_map"),
+                "historical sampler records an incompatible candidate policy",
+            )
+            _require(
+                submitted >= negative_samples,
+                "submitted fewer MAP perturbations than requested",
+            )
+            valid_count_float = onehot_rate * submitted
+            valid_count = int(round(valid_count_float))
+            _require(
+                math.isclose(
+                    valid_count_float, valid_count, abs_tol=1e-8, rel_tol=0.0
+                ),
+                "onehot_valid_rate does not encode an integer MAP count",
+            )
+            _require(
+                valid_count >= negative_samples,
+                "insufficient valid one-hot MAP states",
+            )
+            candidate_count = submitted
+            invalid_count = candidate_count - valid_count
+            samples_used = int(sampler.get("returned_samples", negative_samples))
+            _require(
+                samples_used == negative_samples,
+                "historical MAP sampler returned an unexpected batch size",
+            )
+            discarded_valid = valid_count - samples_used
+
+        unique_states = int(metric.get("negative_unique_states", -1))
+        _require(
+            1 <= unique_states <= samples_used,
+            "negative unique-state count is invalid",
+        )
+        step_unique.append(unique_states)
+
         quantization_error = _finite_float(
             sampler.get("maximum_quantization_error"),
             f"step {expected_step} maximum_quantization_error",
@@ -416,17 +541,28 @@ def _validate_lineage_and_training(
         cumulative_tasks += len(task_names)
         step_tasks.append(len(task_names))
         submitted_perturbations_total += submitted
+        candidate_states_total += candidate_count
         onehot_valid_total += valid_count
+        onehot_invalid_total += invalid_count
+        negative_samples_used_total += samples_used
+        discarded_valid_total += discarded_valid
         step_audit.append(
             {
                 "step": expected_step,
                 "tasks": len(task_names),
                 "cumulative_tasks": cumulative_tasks,
-                "requested_negative_states": negative_samples,
+                "candidate_policy": candidate_policy,
+                "requested_negative_states_minimum": negative_samples,
                 "submitted_perturbations": submitted,
+                "candidate_states_before_onehot": candidate_count,
                 "onehot_valid_candidates": valid_count,
+                "onehot_invalid_candidates": invalid_count,
                 "onehot_valid_rate": onehot_rate,
-                "accepted_negative_states": negative_samples,
+                "accepted_negative_states": samples_used,
+                "discarded_valid_candidates": discarded_valid,
+                "all_valid_returned_rows_used": (
+                    candidate_policy == "all_returned" and discarded_valid == 0
+                ),
                 "unique_negative_states": unique_states,
                 "negative_sudoku_valid_rate": valid_rate,
                 "platform_task_count": len(step_platform_ids),
@@ -438,7 +574,16 @@ def _validate_lineage_and_training(
     _require(len(registries["matrix_hashes"]) == cumulative_tasks, "matrix registry is incomplete")
     _require(len(registries["result_hashes"]) == cumulative_tasks, "result registry is incomplete")
     _require(all(value == 975 for value in submitted_spin_dimensions), "not every task used 975 spins")
-    _require(onehot_valid_total >= expected_steps * negative_samples, "valid one-hot candidates cannot cover training")
+    _require(
+        onehot_valid_total >= expected_steps * negative_samples,
+        "valid one-hot candidates cannot cover training",
+    )
+    if candidate_policy == "all_returned":
+        _require(
+            discarded_valid_total == 0
+            and negative_samples_used_total == onehot_valid_total,
+            "all-returned run did not use every valid returned row",
+        )
 
     lineage_audit = {
         "passed": True,
@@ -451,6 +596,7 @@ def _validate_lineage_and_training(
         "positive_dataset": metadata["positive_dataset"],
         "positive_dataset_sha256": expected_dataset_hash,
         "negative_phase": metadata["negative_phase"],
+        "candidate_policy": candidate_policy,
         "software_negative_samples": 0,
         "post_cim_gibbs_sweeps": 0,
         "post_cim_local_moves": 0,
@@ -464,17 +610,30 @@ def _validate_lineage_and_training(
             "device_resource_verified_from_platform"
         ],
         "all_return_shapes_match_submissions": True,
+        "all_valid_returned_rows_used": (
+            candidate_policy == "all_returned" and discarded_valid_total == 0
+        ),
     }
     task_elapsed_array = np.asarray(task_elapsed, dtype=np.float64)
     training_audit = {
         "config": config,
         "wall_seconds_recorded_by_training": training_seconds,
         "steps": expected_steps,
-        "accepted_negative_states": expected_steps * negative_samples,
+        "requested_negative_states_minimum": expected_steps * negative_samples,
+        "accepted_negative_states": negative_samples_used_total,
         "submitted_perturbations": submitted_perturbations_total,
+        "independent_factor_perturbation_blocks": submitted_perturbations_total,
+        "candidate_states_before_onehot": candidate_states_total,
+        "sampling_rows_across_perturbation_blocks": candidate_states_total,
         "onehot_valid_candidates": onehot_valid_total,
-        "onehot_invalid_candidates": submitted_perturbations_total - onehot_valid_total,
-        "aggregate_onehot_valid_rate": float(onehot_valid_total / submitted_perturbations_total),
+        "onehot_invalid_candidates": onehot_invalid_total,
+        "discarded_valid_candidates": discarded_valid_total,
+        "all_valid_returned_rows_used": (
+            candidate_policy == "all_returned" and discarded_valid_total == 0
+        ),
+        "aggregate_onehot_valid_rate": float(
+            onehot_valid_total / candidate_states_total
+        ),
         "real_cim_tasks": cumulative_tasks,
         "task_counts_by_step": step_tasks,
         "task_count_distribution": _distribution(np.asarray(step_tasks, dtype=np.float64)),
@@ -765,8 +924,13 @@ def main() -> int:
                 "output": str(args.output.resolve()),
                 "checkpoint_sha256": report["checkpoint"]["sha256"],
                 "lineage_passed": lineage["passed"],
+                "candidate_policy": lineage["candidate_policy"],
+                "all_valid_returned_rows_used": lineage[
+                    "all_valid_returned_rows_used"
+                ],
                 "steps": lineage["completed_steps"],
                 "real_cim_tasks": training["real_cim_tasks"],
+                "accepted_negative_states": training["accepted_negative_states"],
                 "conditional_top1_accuracy": diagnostics["single_cell_conditionals"]["argmin_top1_accuracy"],
                 "corruption_above_source_rate": diagnostics["single_cell_corruptions"]["above_source_rate"],
                 "random_at_or_below_max_legal_rate": diagnostics["random_board_audit"]["at_or_below_maximum_legal_energy_rate"],
