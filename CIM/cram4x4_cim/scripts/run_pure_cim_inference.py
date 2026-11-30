@@ -148,6 +148,7 @@ def _validate_task_diagnostics(
     expected_max_spins: int,
     expected_step: int,
     expected_requested_samples: int,
+    expected_inner_sample_number: int | None,
     expected_physical_spins: int,
     expected_blocks_per_task: int,
     previous_cumulative_tasks: int,
@@ -298,9 +299,16 @@ def _validate_task_diagnostics(
             or int(shape[1]) != submitted_spins
         ):
             raise RuntimeError("Kaiwu returned shape does not match submitted spins")
-        inner_samples = int(match.group("samples"))
-        if not 10 <= inner_samples <= 2000 or int(shape[0]) != inner_samples:
-            raise RuntimeError("task-name Sampling count differs from returned rows")
+        requested_inner_samples = int(match.group("samples"))
+        if not 10 <= requested_inner_samples <= 2000:
+            raise RuntimeError("task name records an invalid requested Sampling row count")
+        if (
+            expected_inner_sample_number is not None
+            and requested_inner_samples != expected_inner_sample_number
+        ):
+            raise RuntimeError(
+                "task-name Sampling request differs from the reviewed configuration"
+            )
         returned_rows.append(int(shape[0]))
         ids = record.get("platform_task_ids_from_checkpoint")
         if not isinstance(ids, list) or not ids:
@@ -425,14 +433,15 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
     negative_phase = metadata.get("negative_phase")
     if negative_phase == "kaiwu-real-cim-factor-perturb-and-map-only":
         training_candidate_policy = "blockwise_map"
+        training_inner_sample_number: int | None = None
         if metadata.get("candidate_policy") not in (None, "blockwise_map"):
             raise RuntimeError("historical training has inconsistent candidate_policy")
     elif negative_phase == "kaiwu-real-cim-factor-perturbed-all-returned-rows":
         training_candidate_policy = "all_returned"
         if metadata.get("candidate_policy") != "all_returned":
             raise RuntimeError("all-returned training lacks lineage candidate_policy")
-        sample_number = int(metadata.get("cim_sample_number", -1))
-        if not 10 <= sample_number <= 2000:
+        training_inner_sample_number = int(metadata.get("cim_sample_number", -1))
+        if not 10 <= training_inner_sample_number <= 2000:
             raise RuntimeError("all-returned lineage has an invalid CIM sample number")
     else:
         raise RuntimeError("checkpoint records an unknown negative-phase policy")
@@ -485,16 +494,13 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
             expected_max_spins=expected_max_spins,
             expected_step=expected_step,
             expected_requested_samples=negative_samples,
+            expected_inner_sample_number=training_inner_sample_number,
             expected_physical_spins=expected_physical_spins,
             expected_blocks_per_task=expected_blocks_per_task,
             previous_cumulative_tasks=training_tasks,
             registry=registry,
             expected_candidate_policy=training_candidate_policy,
         )
-        if training_candidate_policy == "all_returned" and any(
-            rows != sample_number for rows in task_audit["returned_rows_per_task"]
-        ):
-            raise RuntimeError("Kaiwu returned-row count differs from training lineage")
         training_tasks += task_audit["tasks"]
         training_perturbations += task_audit["submitted_perturbations"]
         capacity_over_550 |= task_audit["capacity_over_550"]
@@ -799,6 +805,7 @@ def _validate_serialized_result(
         expected_max_spins=int(configuration["cim_max_spins"]),
         expected_step=case_index,
         expected_requested_samples=int(configuration["samples_per_puzzle"]),
+        expected_inner_sample_number=int(configuration["cim_sample_number"]),
         expected_physical_spins=int(configuration["physical_spins_per_block"]),
         expected_blocks_per_task=int(configuration["blocks_per_task"]),
         previous_cumulative_tasks=previous_cumulative_tasks,
@@ -1117,6 +1124,211 @@ def _validate_arguments(args: argparse.Namespace) -> None:
         raise ValueError("task, submission, and network-attempt budgets must be positive")
 
 
+def _training_root_for_compact_checkpoint(checkpoint: Path) -> Path:
+    """Resolve the training directory for a compact model or saved snapshot.
+
+    Normal compact models live directly under the training directory.  Frozen
+    copies used for staged comparisons live one level lower in ``snapshot`` or
+    ``snapshots``; both layouts must bind to the original sibling
+    ``checkpoints/step_XXXX.pt`` journal.
+    """
+
+    resolved = checkpoint.resolve()
+    if resolved.parent.name in {"snapshot", "snapshots"}:
+        return resolved.parent.parent
+    return resolved.parent
+
+
+def _exact_structure_equal(left: Any, right: Any) -> bool:
+    """Compare JSON-like checkpoint metadata without Python's int/float coercion."""
+
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _exact_structure_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _exact_structure_equal(a, b) for a, b in zip(left, right)
+        )
+    return bool(left == right)
+
+
+def _exact_checkpoint_integer(value: Any, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, np.integer)
+    ):
+        raise RuntimeError(f"{name} is not an exact integer")
+    return int(value)
+
+
+def _validate_all_returned_sampler_signature(
+    signature: Any,
+    *,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Fail closed unless the final resumable checkpoint used the reviewed sampler."""
+
+    if not isinstance(signature, dict):
+        raise RuntimeError("final step checkpoint has no sampler signature")
+    metadata = payload["run_metadata"]
+    history = payload["history"]
+    expected = {
+        "type": "KaiwuPerturbAndMapSampler",
+        "backend_type": "KaiwuBackend",
+        "inner_sample_number": int(metadata["cim_sample_number"]),
+        "max_physical_spins": int(metadata["cim_max_spins"]),
+        "requested_device_profile": metadata["requested_device_profile"],
+        "task_mode": "sampling",
+        "candidate_policy": "all_returned",
+        "fill_device_capacity": True,
+        "canonicalize_gauge": True,
+        "task_prefix": f"cram4x4_{metadata['run_id']}",
+        "matrix_scale": history[0]["sampler"]["matrix_scale"],
+    }
+    for key, value in expected.items():
+        if not _exact_structure_equal(signature.get(key), value):
+            raise RuntimeError(
+                f"final step sampler signature mismatch for {key!r}: "
+                f"expected {value!r}, got {signature.get(key)!r}"
+            )
+    for key in ("inner_sample_number", "max_physical_spins"):
+        _exact_checkpoint_integer(
+            signature.get(key), f"final step sampler signature field {key!r}"
+        )
+    for key in ("onehot_penalty", "matrix_scale"):
+        value = signature.get(key)
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, float, np.integer, np.floating))
+            or not np.isfinite(float(value))
+            or float(value) <= 0.0
+        ):
+            raise RuntimeError(
+                f"final step sampler signature has invalid positive field {key!r}"
+            )
+    for key in ("unary_scale", "pairwise_scale"):
+        value = signature.get(key)
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, float, np.integer, np.floating))
+            or not np.isfinite(float(value))
+            or float(value) < 0.0
+        ):
+            raise RuntimeError(
+                f"final step sampler signature has invalid nonnegative field {key!r}"
+            )
+    submission_factor = signature.get("maximum_submission_factor")
+    if (
+        isinstance(submission_factor, (bool, np.bool_))
+        or not isinstance(submission_factor, (int, np.integer))
+        or int(submission_factor) < 1
+    ):
+        raise RuntimeError(
+            "final step sampler signature has invalid maximum_submission_factor"
+        )
+    quantization_resamples = signature.get("maximum_quantization_resamples")
+    if (
+        isinstance(quantization_resamples, (bool, np.bool_))
+        or not isinstance(quantization_resamples, (int, np.integer))
+        or int(quantization_resamples) < 0
+    ):
+        raise RuntimeError(
+            "final step sampler signature has invalid maximum_quantization_resamples"
+        )
+    return {
+        "passed": True,
+        "type": signature["type"],
+        "backend_type": signature["backend_type"],
+        "candidate_policy": signature["candidate_policy"],
+        "inner_sample_number": int(signature["inner_sample_number"]),
+        "task_prefix": signature["task_prefix"],
+    }
+
+
+def _validate_final_training_checkpoint_binding(
+    checkpoint: Path,
+    payload: dict[str, Any],
+    training_audit: dict[str, Any],
+) -> dict[str, Any]:
+    """Bind a compact model exactly to its final resumable training checkpoint."""
+
+    steps = int(training_audit.get("steps", -1))
+    if steps < 1 or len(payload.get("history", [])) != steps:
+        raise RuntimeError("cannot resolve a final step from an incomplete training run")
+    final_step = steps - 1
+    training_root = _training_root_for_compact_checkpoint(checkpoint)
+    step_checkpoint = (
+        training_root / "checkpoints" / f"step_{final_step:04d}.pt"
+    ).resolve()
+    if not step_checkpoint.is_file():
+        raise RuntimeError(
+            f"final resumable training checkpoint does not exist: {step_checkpoint}"
+        )
+    step_payload = torch.load(step_checkpoint, map_location="cpu", weights_only=True)
+    if not isinstance(step_payload, dict):
+        raise RuntimeError("final resumable training checkpoint is not a mapping")
+    recorded_step = _exact_checkpoint_integer(
+        step_payload.get("step"), "final resumable checkpoint step"
+    )
+    if recorded_step != final_step:
+        raise RuntimeError("final resumable training checkpoint records the wrong step")
+
+    for name in ("K", "B"):
+        compact = payload.get(name)
+        resumable = step_payload.get(name)
+        if not isinstance(compact, torch.Tensor) or not isinstance(
+            resumable, torch.Tensor
+        ):
+            raise RuntimeError(f"compact/final checkpoint omits tensor {name}")
+        if not (
+            compact.dtype == resumable.dtype
+            and tuple(compact.shape) == tuple(resumable.shape)
+            and torch.equal(compact.cpu(), resumable.cpu())
+        ):
+            raise RuntimeError(
+                f"compact model tensor {name} differs from the final step checkpoint"
+            )
+    for name in ("config", "run_metadata", "history"):
+        if not _exact_structure_equal(payload.get(name), step_payload.get(name)):
+            raise RuntimeError(
+                f"compact model {name} differs from the final step checkpoint"
+            )
+    if step_payload.get("required_negative_evidence") != "real-cim-all-returned":
+        raise RuntimeError(
+            "final step checkpoint does not require all-returned real-CIM evidence"
+        )
+    expected_tasks = int(training_audit.get("real_cim_tasks", -1))
+    recorded_tasks = _exact_checkpoint_integer(
+        step_payload.get("remote_tasks_used"),
+        "final resumable checkpoint remote_tasks_used",
+    )
+    if recorded_tasks != expected_tasks:
+        raise RuntimeError(
+            "final step checkpoint remote task count differs from its audited history"
+        )
+    signature_audit = _validate_all_returned_sampler_signature(
+        step_payload.get("sampler_signature"),
+        payload=payload,
+    )
+    return {
+        "passed": True,
+        "compact_checkpoint": str(checkpoint.resolve()),
+        "training_root": str(training_root),
+        "final_step": final_step,
+        "final_step_checkpoint": str(step_checkpoint),
+        "final_step_checkpoint_sha256": _sha256_file(step_checkpoint),
+        "exact_parameter_match": True,
+        "exact_config_match": True,
+        "exact_run_metadata_match": True,
+        "exact_history_match": True,
+        "required_negative_evidence": "real-cim-all-returned",
+        "remote_tasks_used": expected_tasks,
+        "sampler_signature": signature_audit,
+    }
+
+
 def _load_complete_model(
     checkpoint: Path,
 ) -> tuple[dict[str, Any], CRAM4x4, dict[str, Any]]:
@@ -1124,6 +1336,11 @@ def _load_complete_model(
     if not isinstance(payload, dict):
         raise RuntimeError("checkpoint payload is not a mapping")
     training_audit = _validate_training_payload(payload)
+    if training_audit.get("candidate_policy") != "all_returned":
+        raise RuntimeError(
+            "this inference experiment requires an explicit all_returned "
+            "real-CIM training lineage"
+        )
     model = CRAM4x4()
     expected_shapes = {"K": tuple(model.K.shape), "B": tuple(model.B.shape)}
     for name, expected_shape in expected_shapes.items():
@@ -1132,6 +1349,13 @@ def _load_complete_model(
             raise RuntimeError(f"checkpoint {name} must have shape {expected_shape}")
         if not value.is_floating_point() or not bool(torch.isfinite(value).all()):
             raise RuntimeError(f"checkpoint {name} must be finite floating point")
+    final_binding = _validate_final_training_checkpoint_binding(
+        checkpoint,
+        payload,
+        training_audit,
+    )
+    training_audit = dict(training_audit)
+    training_audit["final_training_checkpoint_binding"] = final_binding
     with torch.no_grad():
         model.K.copy_(payload["K"])
         model.B.copy_(payload["B"])
@@ -1373,6 +1597,7 @@ def main() -> int:
             expected_max_spins=args.cim_max_spins,
             expected_step=case_index,
             expected_requested_samples=args.samples,
+            expected_inner_sample_number=args.cim_sample_number,
             expected_physical_spins=physical_per_block,
             expected_blocks_per_task=blocks_per_task,
             previous_cumulative_tasks=previous_cumulative_tasks,

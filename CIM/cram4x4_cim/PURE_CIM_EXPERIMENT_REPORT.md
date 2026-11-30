@@ -5,7 +5,9 @@
 > 能量最低的一条，再从这些 winner 中每步取 60 条更新参数；它**没有**统计全部
 > Sampling 返回频率。当前训练实现已改为 `all_returned`：每个 block 的每条合法
 > 返回行（包括重复状态）都进入负相统计，默认 `sample_number=2000`。旧 checkpoint、
-> 数值和下方训练轨迹不能解释为新口径结果；新口径必须重新训练并另行报告。
+> 数值和下方训练轨迹不能解释为新口径结果。新的 20-step 全返回行训练、15/16
+> 条件推理结果和完整方法说明见
+> [`PURE_CIM_ALL_ROWS_EXPERIMENT_REPORT.md`](PURE_CIM_ALL_ROWS_EXPERIMENT_REPORT.md)。
 
 **实验日期：** 2026-11-28  
 **任务：** 4×4 标准数独（4 行、4 列、4 个 2×2 宫）  

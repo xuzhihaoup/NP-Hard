@@ -34,7 +34,7 @@ from cram4x4_cim.energy import CRAM4x4
 from cram4x4_cim.sudoku import N_CELLS, N_VALUES, enumerate_solutions
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 TASK_SUFFIX_PATTERN = re.compile(
     r"_s(?P<step>\d{4,})_p(?P<shard>\d{4,})_n(?P<samples>\d+)_"
@@ -133,6 +133,611 @@ def _load_model(checkpoint: Path) -> tuple[CRAM4x4, dict[str, Any]]:
     return model, payload
 
 
+def _conditional_nll(
+    candidate_costs: np.ndarray, correct_value: int, temperature: float
+) -> float:
+    """Return ``-log p(correct | context)`` at the training temperature."""
+
+    costs = np.asarray(candidate_costs, dtype=np.float64).reshape(-1)
+    _require(
+        len(costs) == N_VALUES and np.isfinite(costs).all(),
+        "conditional costs must contain four finite values",
+    )
+    _require(
+        0 <= correct_value < N_VALUES,
+        "conditional correct value is outside the categorical range",
+    )
+    _require(
+        np.isfinite(temperature) and temperature > 0.0,
+        "conditional temperature must be finite and positive",
+    )
+    logits = -costs / temperature
+    maximum_logit = float(logits.max())
+    log_partition = maximum_logit + float(
+        np.log(np.exp(logits - maximum_logit).sum())
+    )
+    return float(log_partition - logits[correct_value])
+
+
+def _exact_structure_equal(left: Any, right: Any) -> bool:
+    """Compare checkpoint metadata without Python's bool/int/float coercions."""
+
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _exact_structure_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _exact_structure_equal(a, b) for a, b in zip(left, right)
+        )
+    return bool(left == right)
+
+
+def _validate_bound_sampler_signature(
+    signature: Any,
+    model_payload: dict[str, Any],
+    *,
+    onehot_penalty: float,
+) -> dict[str, Any]:
+    """Validate the resume-critical sampler settings in the final checkpoint.
+
+    ``save_training_run`` intentionally keeps the compact model small and does
+    not duplicate the resumable checkpoint's sampler signature.  We therefore
+    bind that signature to independently recorded lineage and task-journal
+    fields instead of merely checking that an arbitrary mapping is present.
+    """
+
+    _require(
+        np.isfinite(onehot_penalty) and onehot_penalty > 0.0,
+        "bound sampler one-hot penalty must be finite and positive",
+    )
+    _require(
+        isinstance(signature, dict),
+        "final checkpoint sampler_signature is not a mapping",
+    )
+    metadata = model_payload.get("run_metadata")
+    history = model_payload.get("history")
+    _require(
+        isinstance(metadata, dict),
+        "compact model run_metadata is not a mapping",
+    )
+    _require(
+        isinstance(history, list) and bool(history),
+        "compact model history is empty",
+    )
+    candidate_policy = metadata.get("candidate_policy", "blockwise_map")
+    _require(
+        candidate_policy in {"blockwise_map", "all_returned"},
+        "compact model records an unknown candidate policy",
+    )
+
+    expected_exact: dict[str, Any] = {
+        "type": "KaiwuPerturbAndMapSampler",
+        "backend_type": "KaiwuBackend",
+        "onehot_penalty": float(onehot_penalty),
+        "max_physical_spins": int(metadata.get("cim_max_spins", -1)),
+        "requested_device_profile": metadata.get("requested_device_profile"),
+        "task_mode": metadata.get("task_mode"),
+        "fill_device_capacity": True,
+        "canonicalize_gauge": True,
+        "task_prefix": f"cram4x4_{metadata.get('run_id')}",
+    }
+    if candidate_policy == "all_returned":
+        expected_exact["candidate_policy"] = "all_returned"
+        expected_exact["inner_sample_number"] = int(
+            metadata.get("cim_sample_number", -1)
+        )
+    else:
+        _require(
+            signature.get("candidate_policy") in (None, "blockwise_map"),
+            "historical sampler signature has the wrong candidate policy",
+        )
+
+    matrix_scales: set[float] = set()
+    requested_rows: set[int] = set()
+    project_numbers: set[Any] = set()
+    for step_index, metric in enumerate(history):
+        _require(isinstance(metric, dict), f"history[{step_index}] is not a mapping")
+        sampler = metric.get("sampler")
+        _require(
+            isinstance(sampler, dict),
+            f"history[{step_index}] sampler is not a mapping",
+        )
+        matrix_scales.add(
+            _finite_float(
+                sampler.get("matrix_scale"),
+                f"history[{step_index}].sampler.matrix_scale",
+            )
+        )
+        records = sampler.get("backend_task_records")
+        _require(
+            isinstance(records, list) and bool(records),
+            f"history[{step_index}] lacks backend task records",
+        )
+        for record in records:
+            _require(isinstance(record, dict), "backend task record is not a mapping")
+            match = TASK_SUFFIX_PATTERN.search(str(record.get("task_name", "")))
+            _require(match is not None, "backend task name has no Sampling row request")
+            requested_rows.add(int(match.group("samples")))
+            project_no = record.get("project_no")
+            _require(
+                project_no is None
+                or (
+                    isinstance(project_no, (str, int))
+                    and not isinstance(project_no, bool)
+                ),
+                "backend task record has an invalid Kaiwu project number",
+            )
+            project_numbers.add(project_no)
+    _require(len(matrix_scales) == 1, "training history changes matrix_scale")
+    _require(len(requested_rows) == 1, "training history changes Sampling row request")
+    _require(len(project_numbers) == 1, "training history changes Kaiwu project number")
+    expected_exact["matrix_scale"] = next(iter(matrix_scales))
+    expected_exact["project_no"] = next(iter(project_numbers))
+    if candidate_policy == "blockwise_map":
+        expected_exact["inner_sample_number"] = next(iter(requested_rows))
+
+    for name, expected in expected_exact.items():
+        _require(
+            name in signature
+            and _exact_structure_equal(signature[name], expected),
+            f"final checkpoint sampler_signature mismatch for {name!r}",
+        )
+    _require(
+        int(signature.get("inner_sample_number", -1)) == next(iter(requested_rows)),
+        "sampler signature Sampling row request differs from task names",
+    )
+    for name in ("unary_scale", "pairwise_scale"):
+        raw_value = signature.get(name)
+        _require(
+            isinstance(raw_value, (int, float, np.integer, np.floating))
+            and not isinstance(raw_value, (bool, np.bool_)),
+            f"sampler_signature.{name} is not numeric",
+        )
+        value = _finite_float(raw_value, f"sampler_signature.{name}")
+        _require(value >= 0.0, f"sampler_signature.{name} must be nonnegative")
+    maximum_submission_factor = signature.get("maximum_submission_factor")
+    maximum_quantization_resamples = signature.get("maximum_quantization_resamples")
+    _require(
+        isinstance(maximum_submission_factor, (int, np.integer))
+        and not isinstance(maximum_submission_factor, (bool, np.bool_))
+        and maximum_submission_factor >= 1,
+        "sampler_signature.maximum_submission_factor must be a positive integer",
+    )
+    _require(
+        isinstance(maximum_quantization_resamples, (int, np.integer))
+        and not isinstance(maximum_quantization_resamples, (bool, np.bool_))
+        and maximum_quantization_resamples >= 0,
+        "sampler_signature.maximum_quantization_resamples must be a nonnegative integer",
+    )
+    return {
+        "passed": True,
+        "candidate_policy": candidate_policy,
+        "sha256": _canonical_json_sha256(signature),
+        "signature": signature,
+    }
+
+
+def _validate_final_training_checkpoint(
+    model_checkpoint: Path,
+    model_payload: dict[str, Any],
+    *,
+    expected_steps: int,
+    onehot_penalty: float,
+) -> dict[str, Any]:
+    """Bind the compact ``model.pt`` artifact to the final resumable step.
+
+    The compact model repeats the training journal but omits optimizer/RNG state.
+    Requiring exact K/B, config, metadata, and history equality with the final
+    step checkpoint prevents an unrelated parameter tensor from being presented
+    together with an otherwise valid hardware journal.  The resumable-only
+    negative-evidence requirement and sampler signature are validated too.
+    """
+
+    _require(expected_steps > 0, "expected_steps must be positive")
+    final_step = expected_steps - 1
+    step_checkpoint = (
+        model_checkpoint.parent
+        / "checkpoints"
+        / f"step_{final_step:04d}.pt"
+    ).resolve()
+    _require(
+        step_checkpoint.is_file(),
+        f"final training checkpoint does not exist: {step_checkpoint}",
+    )
+    step_payload = torch.load(step_checkpoint, map_location="cpu", weights_only=True)
+    _require(isinstance(step_payload, dict), "final step checkpoint is not a mapping")
+    recorded_step = _reported_integer(
+        step_payload.get("step"), "final step checkpoint step"
+    )
+    _require(recorded_step == final_step, "final step checkpoint records the wrong step")
+    for name in ("K", "B"):
+        compact = model_payload.get(name)
+        resumable = step_payload.get(name)
+        _require(
+            isinstance(compact, torch.Tensor) and isinstance(resumable, torch.Tensor),
+            f"compact/final checkpoint omits tensor {name}",
+        )
+        _require(
+            compact.dtype == resumable.dtype
+            and tuple(compact.shape) == tuple(resumable.shape)
+            and torch.equal(compact.cpu(), resumable.cpu()),
+            f"compact model tensor {name} differs from the final step checkpoint",
+        )
+    for name in ("config", "run_metadata", "history"):
+        _require(
+            _exact_structure_equal(
+                model_payload.get(name), step_payload.get(name)
+            ),
+            f"compact model {name} differs from the final step checkpoint",
+        )
+    candidate_policy = model_payload["run_metadata"].get(
+        "candidate_policy", "blockwise_map"
+    )
+    expected_negative_evidence = (
+        "real-cim-all-returned"
+        if candidate_policy == "all_returned"
+        else "real-cim"
+    )
+    _require(
+        step_payload.get("required_negative_evidence")
+        == expected_negative_evidence,
+        "final step checkpoint has the wrong required_negative_evidence",
+    )
+    sampler_signature = _validate_bound_sampler_signature(
+        step_payload.get("sampler_signature"),
+        model_payload,
+        onehot_penalty=onehot_penalty,
+    )
+    expected_remote_tasks = sum(
+        _reported_integer(
+            metric["sampler"].get("tasks"),
+            f"history[{index}].sampler.tasks",
+        )
+        for index, metric in enumerate(model_payload["history"])
+    )
+    recorded_remote_tasks = _reported_integer(
+        step_payload.get("remote_tasks_used"),
+        "final step checkpoint remote_tasks_used",
+    )
+    _require(
+        recorded_remote_tasks == expected_remote_tasks,
+        "final step checkpoint remote task count differs from the task journal",
+    )
+    K = np.asarray(model_payload["K"].detach().cpu().numpy())
+    B = np.asarray(model_payload["B"].detach().cpu().numpy())
+    return {
+        "passed": True,
+        "final_step": final_step,
+        "path": str(step_checkpoint),
+        "sha256": _sha256_file(step_checkpoint),
+        "K_B_typed_array_sha256": _sha256_arrays(K, B),
+        "exact_parameter_match": True,
+        "exact_config_match": True,
+        "exact_run_metadata_match": True,
+        "exact_history_match": True,
+        "required_negative_evidence": expected_negative_evidence,
+        "exact_required_negative_evidence": True,
+        "sampler_signature_validated": sampler_signature["passed"],
+        "sampler_signature_sha256": sampler_signature["sha256"],
+        "sampler_signature": sampler_signature["signature"],
+        "remote_tasks_used": recorded_remote_tasks,
+    }
+
+
+def _integer_like(value: float, name: str, *, tolerance: float = 1e-8) -> int:
+    """Return the nearest integer or reject an impossible aggregate statistic."""
+
+    nearest = int(round(value))
+    _require(
+        math.isclose(value, nearest, abs_tol=tolerance, rel_tol=0.0),
+        f"{name} is not compatible with integer observations",
+    )
+    return nearest
+
+
+def _reported_integer(value: Any, name: str) -> int:
+    """Reject lossy ``int(...)`` coercions in persisted count diagnostics."""
+
+    _require(
+        isinstance(value, (int, np.integer)) and not isinstance(value, bool),
+        f"{name} is not an integer",
+    )
+    return int(value)
+
+
+def _balanced_sum_squares(total: int, parts: int) -> int:
+    """Minimum sum of squares of ``parts`` positive integers totalling ``total``."""
+
+    _require(parts >= 0, "sum-square part count is negative")
+    if parts == 0:
+        _require(total == 0, "zero parts cannot contain a positive total")
+        return 0
+    _require(total >= parts, "positive integer parts exceed their total")
+    quotient, remainder = divmod(total, parts)
+    return remainder * (quotient + 1) ** 2 + (parts - remainder) * quotient**2
+
+
+def _capped_maximum_sum_squares(total: int, parts: int, cap: int) -> int:
+    """Maximum sum of squares with positive integer parts bounded by ``cap``."""
+
+    _require(parts >= 0 and cap >= 1, "invalid capped sum-square arguments")
+    if parts == 0:
+        _require(total == 0, "zero capped parts cannot contain a positive total")
+        return 0
+    _require(parts <= total <= parts * cap, "capped integer partition is impossible")
+    remaining = total - parts
+    squares = parts  # Every positive part starts at one.
+    for _ in range(parts):
+        increment = min(cap - 1, remaining)
+        squares += (1 + increment) ** 2 - 1
+        remaining -= increment
+        if remaining == 0:
+            break
+    _require(remaining == 0, "capped integer partition left an unassigned total")
+    return squares
+
+
+def _validate_per_block_sampling(
+    blocks: Any,
+    *,
+    returned_rows_per_task: list[int],
+    blocks_per_task: list[int],
+) -> dict[str, Any]:
+    """Validate all per-perturbation Sampling diagnostics and their totals."""
+
+    _require(isinstance(blocks, list), "per_block_sampling is not a list")
+    expected_locations = [
+        (task_index, block_index)
+        for task_index, block_count in enumerate(blocks_per_task)
+        for block_index in range(block_count)
+    ]
+    _require(
+        len(blocks) == len(expected_locations),
+        "per_block_sampling length differs from submitted perturbation blocks",
+    )
+    valid_counts: list[int] = []
+    invalid_counts: list[int] = []
+    returned_counts: list[int] = []
+    valid_rates: list[float] = []
+    duplicate_rates: list[float] = []
+    effective_states: list[float] = []
+    maximum_frequencies: list[float] = []
+    minimum_energy_hit_rates: list[float] = []
+    for position, (block, expected_location) in enumerate(
+        zip(blocks, expected_locations)
+    ):
+        _require(
+            isinstance(block, dict),
+            f"per_block_sampling[{position}] is not a mapping",
+        )
+        task_index = _reported_integer(
+            block.get("task_index"), f"per_block_sampling[{position}].task_index"
+        )
+        block_index = _reported_integer(
+            block.get("block_in_task"),
+            f"per_block_sampling[{position}].block_in_task",
+        )
+        _require(
+            (task_index, block_index) == expected_location,
+            f"per_block_sampling[{position}] has the wrong task/block index",
+        )
+        returned = _reported_integer(
+            block.get("returned_rows"),
+            f"per_block_sampling[{position}].returned_rows",
+        )
+        valid = _reported_integer(
+            block.get("onehot_valid"),
+            f"per_block_sampling[{position}].onehot_valid",
+        )
+        invalid = _reported_integer(
+            block.get("onehot_invalid"),
+            f"per_block_sampling[{position}].onehot_invalid",
+        )
+        _require(
+            returned == returned_rows_per_task[task_index] and returned > 0,
+            f"per_block_sampling[{position}] returned-row count is inconsistent",
+        )
+        _require(
+            valid >= 0 and invalid >= 0 and valid + invalid == returned,
+            f"per_block_sampling[{position}] does not conserve valid/invalid rows",
+        )
+        valid_rate = _finite_float(
+            block.get("onehot_valid_rate"),
+            f"per_block_sampling[{position}].onehot_valid_rate",
+        )
+        _require(
+            0.0 <= valid_rate <= 1.0
+            and math.isclose(
+                valid_rate, valid / returned, abs_tol=1e-12, rel_tol=1e-12
+            ),
+            f"per_block_sampling[{position}] valid rate disagrees with counts",
+        )
+        unique_valid = _reported_integer(
+            block.get("unique_valid_states"),
+            f"per_block_sampling[{position}].unique_valid_states",
+        )
+        _require(
+            (valid == 0 and unique_valid == 0)
+            or (valid > 0 and 1 <= unique_valid <= valid),
+            f"per_block_sampling[{position}] has an invalid unique-state count",
+        )
+        duplicate_rate = _finite_float(
+            block.get("duplicate_rate"),
+            f"per_block_sampling[{position}].duplicate_rate",
+        )
+        expected_duplicate_rate = 0.0 if valid == 0 else 1.0 - unique_valid / valid
+        _require(
+            0.0 <= duplicate_rate <= 1.0
+            and math.isclose(
+                duplicate_rate,
+                expected_duplicate_rate,
+                abs_tol=1e-12,
+                rel_tol=1e-12,
+            ),
+            f"per_block_sampling[{position}] duplicate rate disagrees with counts",
+        )
+        maximum_frequency = _finite_float(
+            block.get("maximum_state_frequency"),
+            f"per_block_sampling[{position}].maximum_state_frequency",
+        )
+        effective = _finite_float(
+            block.get("frequency_effective_states"),
+            f"per_block_sampling[{position}].frequency_effective_states",
+        )
+        if valid == 0:
+            _require(
+                unique_valid == 0
+                and maximum_frequency == 0.0
+                and effective == 0.0,
+                f"per_block_sampling[{position}] empty-valid statistics are nonzero",
+            )
+        else:
+            _require(
+                0.0 < maximum_frequency <= 1.0
+                and 1.0 <= effective <= unique_valid,
+                f"per_block_sampling[{position}] frequency statistics are out of range",
+            )
+            maximum_multiplicity = _integer_like(
+                maximum_frequency * valid,
+                f"per_block_sampling[{position}] maximum state multiplicity",
+            )
+            minimum_possible_maximum = math.ceil(valid / unique_valid)
+            maximum_possible_maximum = valid - unique_valid + 1
+            _require(
+                minimum_possible_maximum
+                <= maximum_multiplicity
+                <= maximum_possible_maximum,
+                f"per_block_sampling[{position}] maximum frequency is invalid",
+            )
+            squared_multiplicity_sum = _integer_like(
+                valid * valid / effective,
+                f"per_block_sampling[{position}] inverse-frequency square sum",
+            )
+            _require(
+                squared_multiplicity_sum % 2 == valid % 2,
+                f"per_block_sampling[{position}] effective-state parity is impossible",
+            )
+            minimum_squares = maximum_multiplicity**2 + _balanced_sum_squares(
+                valid - maximum_multiplicity, unique_valid - 1
+            )
+            maximum_squares = maximum_multiplicity**2 + _capped_maximum_sum_squares(
+                valid - maximum_multiplicity,
+                unique_valid - 1,
+                maximum_multiplicity,
+            )
+            _require(
+                minimum_squares
+                <= squared_multiplicity_sum
+                <= maximum_squares,
+                f"per_block_sampling[{position}] effective-state count is invalid",
+            )
+        minimum_energy = _finite_float(
+            block.get("integer_energy_minimum"),
+            f"per_block_sampling[{position}].integer_energy_minimum",
+        )
+        mean_energy = _finite_float(
+            block.get("integer_energy_mean"),
+            f"per_block_sampling[{position}].integer_energy_mean",
+        )
+        standard_deviation = _finite_float(
+            block.get("integer_energy_standard_deviation"),
+            f"per_block_sampling[{position}].integer_energy_standard_deviation",
+            nonnegative=True,
+        )
+        minimum_energy_integer = _integer_like(
+            minimum_energy,
+            f"per_block_sampling[{position}] integer energy minimum",
+        )
+        energy_sum = _integer_like(
+            mean_energy * returned,
+            f"per_block_sampling[{position}] integer energy sum",
+            tolerance=1e-6,
+        )
+        energy_square_sum = _integer_like(
+            (standard_deviation**2 + mean_energy**2) * returned,
+            f"per_block_sampling[{position}] integer energy square sum",
+            tolerance=1e-4,
+        )
+        _require(
+            energy_square_sum % 2 == energy_sum % 2,
+            f"per_block_sampling[{position}] integer energy moments have impossible parity",
+        )
+        _require(
+            mean_energy >= minimum_energy - 1e-12,
+            f"per_block_sampling[{position}] mean energy is below its minimum",
+        )
+        minimum_hit_rate = _finite_float(
+            block.get("minimum_energy_hit_rate"),
+            f"per_block_sampling[{position}].minimum_energy_hit_rate",
+        )
+        minimum_hit_count = _integer_like(
+            minimum_hit_rate * returned,
+            f"per_block_sampling[{position}] minimum-energy hit count",
+        )
+        unique_energies = _reported_integer(
+            block.get("unique_integer_energies"),
+            f"per_block_sampling[{position}].unique_integer_energies",
+        )
+        _require(
+            1 <= unique_energies <= returned,
+            f"per_block_sampling[{position}] unique-energy count is invalid",
+        )
+        _require(
+            1 <= minimum_hit_count <= returned - unique_energies + 1,
+            f"per_block_sampling[{position}] minimum-energy multiplicity is impossible",
+        )
+        if unique_energies == 1:
+            _require(
+                minimum_hit_count == returned
+                and energy_sum == returned * minimum_energy_integer
+                and standard_deviation == 0.0,
+                f"per_block_sampling[{position}] one-energy statistics are inconsistent",
+            )
+        else:
+            minimum_possible_sum = (
+                returned * minimum_energy_integer
+                + (returned - minimum_hit_count)
+                + (unique_energies - 1) * (unique_energies - 2) // 2
+            )
+            _require(
+                energy_sum >= minimum_possible_sum and standard_deviation > 0.0,
+                f"per_block_sampling[{position}] integer energy statistics are impossible",
+            )
+        returned_counts.append(returned)
+        valid_counts.append(valid)
+        invalid_counts.append(invalid)
+        valid_rates.append(valid_rate)
+        duplicate_rates.append(duplicate_rate)
+        effective_states.append(effective)
+        maximum_frequencies.append(maximum_frequency)
+        minimum_energy_hit_rates.append(minimum_hit_rate)
+    return {
+        "passed": True,
+        "blocks": len(blocks),
+        "returned_rows": int(sum(returned_counts)),
+        "onehot_valid": int(sum(valid_counts)),
+        "onehot_invalid": int(sum(invalid_counts)),
+        "onehot_valid_rate_block_unweighted": _distribution(
+            np.asarray(valid_rates, dtype=np.float64)
+        ),
+        "duplicate_rate_block_unweighted": _distribution(
+            np.asarray(duplicate_rates, dtype=np.float64)
+        ),
+        "frequency_effective_states_block_unweighted": _distribution(
+            np.asarray(effective_states, dtype=np.float64)
+        ),
+        "maximum_state_frequency_block_unweighted": _distribution(
+            np.asarray(maximum_frequencies, dtype=np.float64)
+        ),
+        "minimum_energy_hit_rate_block_unweighted": _distribution(
+            np.asarray(minimum_energy_hit_rates, dtype=np.float64)
+        ),
+    }
+
+
 def _validate_lineage_and_training(
     payload: dict[str, Any], *, expected_steps: int
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -215,14 +820,24 @@ def _validate_lineage_and_training(
     _require(len(history) == expected_steps, "training history is incomplete")
     negative_samples = int(config.get("negative_samples", -1))
     _require(negative_samples > 0, "negative_samples must be positive")
-    for name in (
-        "temperature",
-        "learning_rate",
-        "l2",
-        "gradient_clip",
-        "parameter_clip",
-    ):
-        _finite_float(config.get(name), f"config.{name}", nonnegative=True)
+    temperature = _finite_float(config.get("temperature"), "config.temperature")
+    learning_rate = _finite_float(
+        config.get("learning_rate"), "config.learning_rate"
+    )
+    l2 = _finite_float(config.get("l2"), "config.l2", nonnegative=True)
+    gradient_clip = _finite_float(
+        config.get("gradient_clip"), "config.gradient_clip"
+    )
+    del l2
+    _require(temperature > 0.0, "config.temperature must be positive")
+    _require(learning_rate > 0.0, "config.learning_rate must be positive")
+    _require(gradient_clip > 0.0, "config.gradient_clip must be positive")
+    parameter_clip_raw = config.get("parameter_clip")
+    if parameter_clip_raw is not None:
+        parameter_clip = _finite_float(
+            parameter_clip_raw, "config.parameter_clip"
+        )
+        _require(parameter_clip > 0.0, "config.parameter_clip must be positive")
     training_seconds = _finite_float(payload.get("seconds"), "seconds", nonnegative=True)
 
     registries: dict[str, set[str]] = {
@@ -241,6 +856,8 @@ def _validate_lineage_and_training(
     step_unique: list[int] = []
     step_valid_rates: list[float] = []
     step_audit: list[dict[str, Any]] = []
+    per_block_step_audits: list[dict[str, Any]] = []
+    recorded_approximate_boltzmann_flags: list[bool] = []
     submitted_perturbations_total = 0
     candidate_states_total = 0
     onehot_valid_total = 0
@@ -275,7 +892,6 @@ def _validate_lineage_and_training(
         sampler_required = {
             "evidence": "real-cim",
             "hardware_generated": True,
-            "approximate_boltzmann": True,
             "post_cim_gibbs_sweeps": 0,
             "post_cim_local_moves": 0,
             "invalid_encoding_policy": "reject_and_resubmit",
@@ -292,6 +908,26 @@ def _validate_lineage_and_training(
                 sampler.get(key) == expected,
                 f"step {expected_step} sampler mismatch for {key!r}",
             )
+        # These attestations were added with the all-returned producer.  Old
+        # blockwise-MAP artifacts predate the fields, while their root lineage
+        # still proves the same zero-software / no-Sudoku-filter invariants.
+        for key, expected in {
+            "software_negative_samples": 0,
+            "sudoku_filter_on_negative_states": False,
+        }.items():
+            if candidate_policy == "all_returned" or key in sampler:
+                _require(
+                    sampler.get(key) == expected,
+                    f"step {expected_step} sampler mismatch for {key!r}",
+                )
+        approximate_boltzmann_flag = sampler.get("approximate_boltzmann")
+        _require(
+            isinstance(approximate_boltzmann_flag, bool),
+            f"step {expected_step} approximate_boltzmann flag is not boolean",
+        )
+        # This is preserved only as a producer-side label.  Neither a true flag
+        # nor this lineage audit proves a target-temperature Boltzmann law.
+        recorded_approximate_boltzmann_flags.append(approximate_boltzmann_flag)
         expected_sampler_name = (
             "kaiwu_factor_perturbed_sampling"
             if candidate_policy == "all_returned"
@@ -397,7 +1033,16 @@ def _validate_lineage_and_training(
                 and int(returned_shape[1]) == submitted_spins,
                 "returned result shape disagrees with submitted matrix",
             )
-            _require(int(returned_shape[0]) == int(match.group("samples")), "returned rows disagree with task-name sample count")
+            requested_rows = int(match.group("samples"))
+            _require(
+                10 <= requested_rows <= 2000,
+                "task name records an invalid requested Sampling row count",
+            )
+            if candidate_policy == "all_returned":
+                _require(
+                    requested_rows == cim_sample_number,
+                    "task-name request differs from lineage cim_sample_number",
+                )
             platform_ids = record.get("platform_task_ids_from_checkpoint")
             _require(isinstance(platform_ids, list) and bool(platform_ids), "task has no platform task ID")
             for platform_id in platform_ids:
@@ -495,6 +1140,30 @@ def _validate_lineage_and_training(
                 int(metric.get("negative_samples_used", -1)) == samples_used,
                 "metric sample count differs from all-returned sampler",
             )
+            _require(
+                int(sampler.get("independent_factor_perturbations", -1))
+                == submitted,
+                "independent perturbation count differs from submitted blocks",
+            )
+            per_block_audit = _validate_per_block_sampling(
+                sampler.get("per_block_sampling"),
+                returned_rows_per_task=step_returned_rows,
+                blocks_per_task=integer_blocks,
+            )
+            _require(
+                per_block_audit["returned_rows"] == candidate_count,
+                "per-block returned rows do not sum to the candidate count",
+            )
+            _require(
+                per_block_audit["onehot_valid"] == valid_count,
+                "per-block valid rows do not sum to the aggregate valid count",
+            )
+            _require(
+                per_block_audit["onehot_invalid"] == invalid_count,
+                "per-block invalid rows do not sum to the aggregate invalid count",
+            )
+            per_block_audit["step"] = expected_step
+            per_block_step_audits.append(per_block_audit)
         else:
             _require(
                 sampler.get("candidate_policy") in (None, "blockwise_map"),
@@ -531,6 +1200,11 @@ def _validate_lineage_and_training(
             "negative unique-state count is invalid",
         )
         step_unique.append(unique_states)
+        if "unique_states" in sampler:
+            _require(
+                int(sampler["unique_states"]) == unique_states,
+                "sampler and metric unique-state counts differ",
+            )
 
         quantization_error = _finite_float(
             sampler.get("maximum_quantization_error"),
@@ -613,6 +1287,13 @@ def _validate_lineage_and_training(
         "all_valid_returned_rows_used": (
             candidate_policy == "all_returned" and discarded_valid_total == 0
         ),
+        "boltzmann_distribution_validated": False,
+        "method_qualification": (
+            "A producer-side approximate_boltzmann flag is provenance only. "
+            "This audit does not prove an exact or target-temperature Boltzmann "
+            "distribution. In all_returned mode, many CIM rows share each factor "
+            "perturbation and are not independent factor perturbations."
+        ),
     }
     task_elapsed_array = np.asarray(task_elapsed, dtype=np.float64)
     training_audit = {
@@ -630,6 +1311,23 @@ def _validate_lineage_and_training(
         "discarded_valid_candidates": discarded_valid_total,
         "all_valid_returned_rows_used": (
             candidate_policy == "all_returned" and discarded_valid_total == 0
+        ),
+        "recorded_approximate_boltzmann_flags": sorted(
+            set(recorded_approximate_boltzmann_flags)
+        ),
+        "boltzmann_distribution_validated": False,
+        "sampling_estimator_qualification": (
+            (
+                "All one-hot-valid returned rows are pooled with multiplicity. "
+                "Rows inside one block share a single factor perturbation; raw "
+                "row count is therefore distinct from independent perturbation "
+                "count."
+            )
+            if candidate_policy == "all_returned"
+            else (
+                "Historical blockwise_map retains one selected candidate per "
+                "factor perturbation and is not an all-returned frequency estimator."
+            )
         ),
         "aggregate_onehot_valid_rate": float(
             onehot_valid_total / candidate_states_total
@@ -654,14 +1352,29 @@ def _validate_lineage_and_training(
         "first_task_name": task_journal_for_hash[0]["task_name"],
         "last_task_name": task_journal_for_hash[-1]["task_name"],
         "step_audit": step_audit,
+        "per_block_sampling_audit_by_step": per_block_step_audits,
     }
     return lineage_audit, training_audit
 
 
 def _model_diagnostics(
-    model: CRAM4x4, *, random_states: int, random_seed: int
+    model: CRAM4x4,
+    *,
+    random_states: int,
+    random_seed: int,
+    temperature: float,
+    parameter_clip: float | None,
 ) -> dict[str, Any]:
     _require(random_states == 100_000, "final-model audit requires exactly 100000 random boards")
+    _require(
+        np.isfinite(temperature) and temperature > 0.0,
+        "model-audit temperature must be finite and positive",
+    )
+    if parameter_clip is not None:
+        _require(
+            np.isfinite(parameter_clip) and parameter_clip > 0.0,
+            "model-audit parameter clip must be finite and positive",
+        )
     energy = model.to_categorical()
     solutions = enumerate_solutions()
     _require(solutions.shape == (288, 16), "solution enumeration is not (288,16)")
@@ -669,6 +1382,7 @@ def _model_diagnostics(
 
     conditional_margins = np.empty(288 * 16, dtype=np.float64)
     conditional_correct = np.empty(288 * 16, dtype=bool)
+    conditional_nll = np.empty(288 * 16, dtype=np.float64)
     corruption_boards = np.empty((288 * 16 * 3, 16), dtype=np.int64)
     corruption_source_energy = np.empty(288 * 16 * 3, dtype=np.float64)
     conditional_index = 0
@@ -683,6 +1397,9 @@ def _model_diagnostics(
             )
             conditional_correct[conditional_index] = (
                 int(np.argmin(fields[cell])) == correct_value
+            )
+            conditional_nll[conditional_index] = _conditional_nll(
+                fields[cell], correct_value, temperature
             )
             conditional_index += 1
             for value in range(N_VALUES):
@@ -716,6 +1433,11 @@ def _model_diagnostics(
     K = model.K.detach().cpu().numpy()
     B = model.B.detach().cpu().numpy()
     parameter_values = np.concatenate((K.reshape(-1), B.reshape(-1)))
+    parameter_clip_hits = (
+        None
+        if parameter_clip is None
+        else int(np.count_nonzero(np.abs(parameter_values) >= parameter_clip))
+    )
     return {
         "parameters": {
             "count": int(model.parameter_count),
@@ -725,6 +1447,8 @@ def _model_diagnostics(
             "l2_norm": float(np.linalg.norm(parameter_values)),
             "minimum": float(parameter_values.min()),
             "maximum": float(parameter_values.max()),
+            "configured_clip": parameter_clip,
+            "values_at_or_beyond_configured_clip": parameter_clip_hits,
             "K_B_typed_array_sha256": _sha256_arrays(K, B),
         },
         "legal_terminal_boards": {
@@ -738,10 +1462,19 @@ def _model_diagnostics(
             "argmin_top1_correct": int(conditional_correct.sum()),
             "argmin_top1_incorrect": int((~conditional_correct).sum()),
             "argmin_top1_accuracy": float(conditional_correct.mean()),
+            "temperature": temperature,
+            "mean_pseudolikelihood_nll": float(conditional_nll.mean()),
+            "pseudolikelihood_nll_distribution": _distribution(conditional_nll),
             "correct_is_strict_minimum_count": int(np.count_nonzero(conditional_margins > 0.0)),
             "correct_is_strict_minimum_rate": float(np.mean(conditional_margins > 0.0)),
             "correct_is_a_minimum_count": int(np.count_nonzero(conditional_margins >= 0.0)),
             "correct_is_a_minimum_rate": float(np.mean(conditional_margins >= 0.0)),
+            "correct_is_tied_minimum_count": int(np.count_nonzero(conditional_margins == 0.0)),
+            "correct_is_tied_minimum_rate": float(np.mean(conditional_margins == 0.0)),
+            "argmin_tie_qualification": (
+                "argmin_top1 uses NumPy's first-index tie break; strict-minimum "
+                "rate is the tie-independent ranking metric"
+            ),
             "margin_distribution": _distribution(conditional_margins),
         },
         "single_cell_corruptions": {
@@ -892,10 +1625,23 @@ def main() -> int:
     lineage, training = _validate_lineage_and_training(
         payload, expected_steps=args.expected_steps
     )
+    final_checkpoint_binding = _validate_final_training_checkpoint(
+        checkpoint,
+        payload,
+        expected_steps=args.expected_steps,
+        onehot_penalty=args.onehot_penalty,
+    )
+    config = payload["config"]
+    parameter_clip_raw = config.get("parameter_clip")
+    parameter_clip = (
+        None if parameter_clip_raw is None else float(parameter_clip_raw)
+    )
     diagnostics = _model_diagnostics(
         model,
         random_states=args.random_states,
         random_seed=args.random_seed,
+        temperature=float(config["temperature"]),
+        parameter_clip=parameter_clip,
     )
     mapping = _mapping_diagnostics(
         model,
@@ -912,6 +1658,7 @@ def main() -> int:
             "path": str(checkpoint),
             "sha256": _sha256_file(checkpoint),
         },
+        "final_training_checkpoint_binding": final_checkpoint_binding,
         "lineage_audit": lineage,
         "training_audit": training,
         "model_audit": diagnostics,
@@ -927,6 +1674,9 @@ def main() -> int:
                 "candidate_policy": lineage["candidate_policy"],
                 "all_valid_returned_rows_used": lineage[
                     "all_valid_returned_rows_used"
+                ],
+                "final_training_checkpoint_bound": final_checkpoint_binding[
+                    "passed"
                 ],
                 "steps": lineage["completed_steps"],
                 "real_cim_tasks": training["real_cim_tasks"],

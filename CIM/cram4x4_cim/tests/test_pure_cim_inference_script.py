@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import numpy as np
+import torch
 
 from cram4x4_cim.energy import make_rule_model
 from cram4x4_cim.sudoku import enumerate_solutions, is_valid_solution
@@ -33,6 +34,8 @@ def _task_diagnostics(
     max_spins: int = 1000,
     block_count: int = 9,
     requested_samples: int = 2,
+    inner_sample_number: int = 10,
+    returned_rows: int | None = None,
     cumulative_tasks: int = 1,
     candidate_policy: str = "blockwise_map",
 ) -> dict:
@@ -40,8 +43,11 @@ def _task_diagnostics(
     result_hash = result_hash or _sha("b")
     submitted_spins = block_count * physical_spins
     profile = f"spqc-{max_spins}"
+    actual_returned_rows = (
+        inner_sample_number if returned_rows is None else returned_rows
+    )
     task_name = (
-        f"fixture_sampling_m{max_spins}_s{step:04d}_p0000_n10_"
+        f"fixture_sampling_m{max_spins}_s{step:04d}_p0000_n{inner_sample_number}_"
         f"{matrix_hash[:12]}"
     )
     record = {
@@ -55,7 +61,7 @@ def _task_diagnostics(
         "matrix_sha256": matrix_hash,
         "matrix_minimum": -4,
         "matrix_maximum": 5,
-        "returned_shape": [10, submitted_spins],
+        "returned_shape": [actual_returned_rows, submitted_spins],
         "result_sha256": result_hash,
         "checkpoint_preexisting": False,
         "checkpoint_result_files": [f"{task_name}_{platform_id}_results.pkl"],
@@ -99,13 +105,13 @@ def _task_diagnostics(
         "unique_states": requested_samples,
     }
     if candidate_policy == "all_returned":
-        candidate_count = 10 * block_count
+        candidate_count = actual_returned_rows * block_count
         valid_count = candidate_count - 2
         diagnostics.update(
             {
                 "candidate_policy": "all_returned",
                 "all_returned_samples_used": True,
-                "returned_rows_per_task": [10],
+                "returned_rows_per_task": [actual_returned_rows],
                 "candidate_states_before_onehot": candidate_count,
                 "onehot_valid_candidates": valid_count,
                 "onehot_invalid_candidates": 2,
@@ -122,13 +128,12 @@ def _training_payload(
     *, steps: int = 1, over_550: bool = True, all_returned: bool = False
 ) -> dict:
     history = []
-    hexadecimal = "0123456789abcdef"
     for step in range(steps):
         block_count = 9 if over_550 else 8
         sampler = _task_diagnostics(
             step=step,
-            matrix_hash=_sha(hexadecimal[(10 + step) % 16]),
-            result_hash=_sha(hexadecimal[(12 + step) % 16]),
+            matrix_hash=f"{step + 1:064x}",
+            result_hash=f"{10_000 + step:064x}",
             platform_id=f"platform-{step}",
             block_count=block_count,
             cumulative_tasks=step + 1,
@@ -185,6 +190,68 @@ def _training_payload(
             "run_id": "training-fixture",
         },
     }
+
+
+def _write_bound_all_returned_fixture(
+    root: Path,
+    *,
+    snapshot: bool = False,
+    steps: int = 1,
+    write_final_step: bool = True,
+) -> tuple[Path, Path, dict, dict]:
+    """Write a compact fixture and its exact final resumable checkpoint."""
+
+    payload = _training_payload(steps=steps, all_returned=True)
+    model = make_rule_model()
+    payload.update(
+        {
+            "K": model.K.detach().clone(),
+            "B": model.B.detach().clone(),
+        }
+    )
+    compact_path = (
+        root / "snapshots" / f"model-step{steps}.pt"
+        if snapshot
+        else root / "model.pt"
+    )
+    compact_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, compact_path)
+
+    final_step = steps - 1
+    step_path = root / "checkpoints" / f"step_{final_step:04d}.pt"
+    step_payload = {
+        "K": payload["K"].clone(),
+        "B": payload["B"].clone(),
+        "config": copy.deepcopy(payload["config"]),
+        "run_metadata": copy.deepcopy(payload["run_metadata"]),
+        "history": copy.deepcopy(payload["history"]),
+        "step": final_step,
+        "required_negative_evidence": "real-cim-all-returned",
+        "remote_tasks_used": steps,
+        "sampler_signature": {
+            "type": "KaiwuPerturbAndMapSampler",
+            "backend_type": "KaiwuBackend",
+            "onehot_penalty": 8.0,
+            "matrix_scale": 16.0,
+            "unary_scale": 0.2,
+            "pairwise_scale": 0.9,
+            "inner_sample_number": 10,
+            "max_physical_spins": 1000,
+            "requested_device_profile": "spqc-1000",
+            "task_mode": "sampling",
+            "candidate_policy": "all_returned",
+            "fill_device_capacity": True,
+            "maximum_submission_factor": 1,
+            "maximum_quantization_resamples": 20,
+            "canonicalize_gauge": True,
+            "task_prefix": "cram4x4_training-fixture",
+            "project_no": None,
+        },
+    }
+    if write_final_step:
+        step_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(step_payload, step_path)
+    return compact_path, step_path, payload, step_payload
 
 
 def _candidate_fixture():
@@ -268,6 +335,40 @@ class PureCIMInferenceScriptTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     SCRIPT._validate_training_payload(bad)
 
+    def test_all_returned_lineage_separates_requested_from_actual_rows(self):
+        payload = _training_payload(all_returned=True)
+        payload["run_metadata"]["cim_sample_number"] = 2000
+        metric = payload["history"][0]
+        sampler = metric["sampler"]
+        requested_name = sampler["task_names"][0].replace("_n10_", "_n2000_")
+        sampler["task_names"][0] = requested_name
+        sampler["backend_task_records"][0]["task_name"] = requested_name
+        sampler["backend_task_records"][0]["returned_shape"][0] = 2001
+        sampler["returned_rows_per_task"] = [2001]
+        sampler["candidate_states_before_onehot"] = 18_009
+        sampler["onehot_valid_candidates"] = 18_007
+        sampler["onehot_invalid_candidates"] = 2
+        sampler["returned_samples"] = 18_007
+        sampler["onehot_valid_rate"] = 18_007 / 18_009
+        sampler["unique_states"] = 18_006
+        metric["negative_samples_used"] = 18_007
+        metric["negative_unique_states"] = 18_006
+
+        audit = SCRIPT._validate_training_payload(payload)
+        self.assertEqual(audit["candidate_states_before_onehot"], 18_009)
+        self.assertEqual(audit["negative_samples_used"], 18_007)
+        self.assertTrue(audit["all_valid_returned_rows_used"])
+
+        wrong_request = copy.deepcopy(payload)
+        wrong_sampler = wrong_request["history"][0]["sampler"]
+        wrong_name = wrong_sampler["task_names"][0].replace(
+            "_n2000_", "_n1999_"
+        )
+        wrong_sampler["task_names"][0] = wrong_name
+        wrong_sampler["backend_task_records"][0]["task_name"] = wrong_name
+        with self.assertRaisesRegex(RuntimeError, "reviewed configuration"):
+            SCRIPT._validate_training_payload(wrong_request)
+
     def test_training_history_strict_audit_and_absent_legacy_fallback_field(self):
         payload = _training_payload(steps=2)
         audit = SCRIPT._validate_training_payload(payload)
@@ -318,6 +419,7 @@ class PureCIMInferenceScriptTests(unittest.TestCase):
             expected_max_spins=1000,
             expected_step=0,
             expected_requested_samples=30,
+            expected_inner_sample_number=10,
             expected_physical_spins=33,
             expected_blocks_per_task=30,
             previous_cumulative_tasks=0,
@@ -334,6 +436,7 @@ class PureCIMInferenceScriptTests(unittest.TestCase):
                 expected_max_spins=1000,
                 expected_step=0,
                 expected_requested_samples=30,
+                expected_inner_sample_number=10,
                 expected_physical_spins=33,
                 expected_blocks_per_task=30,
                 previous_cumulative_tasks=0,
@@ -349,11 +452,163 @@ class PureCIMInferenceScriptTests(unittest.TestCase):
                 expected_max_spins=1000,
                 expected_step=0,
                 expected_requested_samples=30,
+                expected_inner_sample_number=10,
                 expected_physical_spins=33,
                 expected_blocks_per_task=30,
                 previous_cumulative_tasks=0,
                 registry=SCRIPT._new_evidence_registry(),
             )
+
+    def test_inference_task_checks_request_but_allows_extra_returned_row(self):
+        diagnostics = _task_diagnostics(
+            physical_spins=33,
+            block_count=30,
+            requested_samples=30,
+            inner_sample_number=100,
+            returned_rows=101,
+        )
+        audit = SCRIPT._validate_task_diagnostics(
+            diagnostics,
+            expected_profile="spqc-1000",
+            expected_max_spins=1000,
+            expected_step=0,
+            expected_requested_samples=30,
+            expected_inner_sample_number=100,
+            expected_physical_spins=33,
+            expected_blocks_per_task=30,
+            previous_cumulative_tasks=0,
+            registry=SCRIPT._new_evidence_registry(),
+        )
+        self.assertEqual(audit["returned_rows_per_task"], [101])
+
+        with self.assertRaisesRegex(RuntimeError, "reviewed configuration"):
+            SCRIPT._validate_task_diagnostics(
+                diagnostics,
+                expected_profile="spqc-1000",
+                expected_max_spins=1000,
+                expected_step=0,
+                expected_requested_samples=30,
+                expected_inner_sample_number=99,
+                expected_physical_spins=33,
+                expected_blocks_per_task=30,
+                previous_cumulative_tasks=0,
+                registry=SCRIPT._new_evidence_registry(),
+            )
+
+    def test_complete_model_requires_explicit_all_returned_lineage(self):
+        model = make_rule_model()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            historical = _training_payload(all_returned=False)
+            historical.update({"K": model.K.detach(), "B": model.B.detach()})
+            historical_path = root / "historical.pt"
+            torch.save(historical, historical_path)
+            with self.assertRaisesRegex(RuntimeError, "explicit all_returned"):
+                SCRIPT._load_complete_model(historical_path)
+
+            all_returned_path, _, _, _ = _write_bound_all_returned_fixture(
+                root / "bound"
+            )
+            _, _, audit = SCRIPT._load_complete_model(all_returned_path)
+            self.assertEqual(audit["candidate_policy"], "all_returned")
+            self.assertTrue(audit["final_training_checkpoint_binding"]["passed"])
+
+    def test_snapshot_model_step20_binds_to_training_step_0019(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            compact, final_step, payload, _ = _write_bound_all_returned_fixture(
+                root,
+                snapshot=True,
+                steps=20,
+            )
+            _, _, audit = SCRIPT._load_complete_model(compact)
+            binding = audit["final_training_checkpoint_binding"]
+            self.assertEqual(Path(binding["training_root"]), root.resolve())
+            self.assertEqual(
+                Path(binding["final_step_checkpoint"]), final_step.resolve()
+            )
+            self.assertEqual(binding["final_step"], 19)
+            self.assertEqual(binding["required_negative_evidence"], "real-cim-all-returned")
+            self.assertEqual(
+                binding["sampler_signature"]["candidate_policy"], "all_returned"
+            )
+
+            singular_snapshot = root / "snapshot" / "model-step20.pt"
+            singular_snapshot.parent.mkdir(parents=True)
+            torch.save(payload, singular_snapshot)
+            _, _, singular_audit = SCRIPT._load_complete_model(singular_snapshot)
+            self.assertEqual(
+                singular_audit["final_training_checkpoint_binding"]["final_step"],
+                19,
+            )
+
+    def test_final_checkpoint_binding_rejects_every_mutable_contract_field(self):
+        def mutate_K(step_payload):
+            step_payload["K"] = step_payload["K"].clone()
+            step_payload["K"][0, 0, 0] += 1.0
+
+        def mutate_B(step_payload):
+            step_payload["B"] = step_payload["B"].clone()
+            step_payload["B"][0, 0] += 1.0
+
+        mutations = {
+            "K": mutate_K,
+            "B": mutate_B,
+            "config": lambda value: value["config"].update({"temperature": 2.0}),
+            "config_numeric_type": lambda value: value["config"].update(
+                {"negative_samples": 2.0}
+            ),
+            "run_metadata": lambda value: value["run_metadata"].update(
+                {"run_id": "different-training-run"}
+            ),
+            "history": lambda value: value["history"][0].update(
+                {"negative_unique_states": 1}
+            ),
+            "required_negative_evidence": lambda value: value.update(
+                {"required_negative_evidence": "real-cim"}
+            ),
+            "signature_policy": lambda value: value["sampler_signature"].update(
+                {"candidate_policy": "blockwise_map"}
+            ),
+            "signature_backend": lambda value: value["sampler_signature"].update(
+                {"backend_type": "FakeCIMBackend"}
+            ),
+            "signature_inner_rows": lambda value: value["sampler_signature"].update(
+                {"inner_sample_number": 11}
+            ),
+            "signature_inner_rows_type": lambda value: value[
+                "sampler_signature"
+            ].update({"inner_sample_number": 10.0}),
+            "remote_tasks_used": lambda value: value.update(
+                {"remote_tasks_used": 2}
+            ),
+            "remote_tasks_used_type": lambda value: value.update(
+                {"remote_tasks_used": 1.0}
+            ),
+            "step": lambda value: value.update({"step": 99}),
+            "step_type": lambda value: value.update({"step": 0.0}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                compact, step_path, _, step_payload = (
+                    _write_bound_all_returned_fixture(root)
+                )
+                mutate(step_payload)
+                torch.save(step_payload, step_path)
+                with self.assertRaises(RuntimeError):
+                    SCRIPT._load_complete_model(compact)
+
+    def test_final_checkpoint_binding_rejects_missing_final_step(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            compact, expected_step, _, _ = _write_bound_all_returned_fixture(
+                root,
+                write_final_step=False,
+            )
+            self.assertFalse(expected_step.exists())
+            with self.assertRaisesRegex(RuntimeError, "does not exist"):
+                SCRIPT._load_complete_model(compact)
 
     def test_candidate_audit_is_energy_only_and_recomputes_clues_energy_counts(self):
         energy, puzzle, target, selected, selected_energy, diagnostics = (
@@ -491,6 +746,7 @@ class PureCIMInferenceScriptTests(unittest.TestCase):
         configuration = {
             "requested_device_profile": "spqc-1000",
             "cim_max_spins": 1000,
+            "cim_sample_number": 10,
             "samples_per_puzzle": 2,
             "physical_spins_per_block": 33,
             "blocks_per_task": 30,

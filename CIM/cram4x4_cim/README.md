@@ -114,20 +114,23 @@ PYTHONPATH=src python scripts/run_real_ab_smoke.py --confirm-remote
 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（及对应小写变量）；不要修改系统的
 全局代理。授权仍由权限 600 的私密环境文件提供，禁止在命令行或 Markdown 中写值。
 
-当前实测结果（历史 `blockwise-min` 训练，尚未按全返回行口径重训）：
+当前最新结果是 2026-11-29 至 2026-11-30 完成的真实 CIM `all_returned` 实验：
 
-- **最新严格主结果：** `K/B` 从全零开始完成 20 步真实 CIM 负相训练，1,200 个
-  接受负样本全部来自 85 个 Kaiwu 任务；软件负相、后处理 Gibbs、局部搜索和
-  fallback 均为 0；训练任务均成功提交并返回 975-spin 矩阵；
-- 最终模型对 288 个合法终盘的 4,608 个单格条件预测 top-1 为 99.41%；
-- 使用冻结模型做纯真实 CIM 条件 MAP 推理，8 个自由格编译为 33-spin block，
-  30 块打包为 990-spin 矩阵；`matrix_scale=24`、Sampling 返回 100 行时，校准
-  smoke 的 4 道 8-clue 唯一解题为 4/4；
-- 冻结上述配置后，以新 `suite_seed=20261129` 在 16 道不同 8-clue 题上进行主评测：
-  最终输出 14/16（87.5%），正确目标进入候选集 15/16（93.75%）；case 7 是候选
-  未命中，case 15 是模型能量把已命中的目标排在非法状态之后；
-- 完整严格口径、训练审计、推理对照和复现命令见
-  [`PURE_CIM_EXPERIMENT_REPORT.md`](PURE_CIM_EXPERIMENT_REPORT.md)。
+- `K/B/Adam` 从全零开始训练 20 步，每步请求一个装有 15 个 factor-Gumbel 扰动
+  block 的 975-spin 任务，每个任务请求 2,000 行 Sampling；
+- 20 个真实任务实际返回 40,002 行，展开为 600,030 个 block-row；其中 438,375
+  个 one-hot 合法状态全部保留重复频数进入负相，合法行丢弃数为 0；
+- 没有软件负相、后处理 Gibbs、局部搜索、repair 或 fallback；
+- 最终模型对 4,608 个单格条件的严格最小率为 99.566%，10 万随机棋盘中只有
+  0.028% 的能量不高于最差合法终盘；
+- 同一 4 题 validation 从 step 10 的 2/4 提升到 step 20 的 4/4；冻结配置后，
+  16 道独立 clue-mask test 为 **15/16（93.75%）**，候选命中也是 15/16；
+- 完整的训练、分布估计、推理、测试、失败分析、学习率与轮次结论见
+  [`PURE_CIM_ALL_ROWS_EXPERIMENT_REPORT.md`](PURE_CIM_ALL_ROWS_EXPERIMENT_REPORT.md)。
+
+旧的 `blockwise-min` 20-step 训练（1,200 个 winner、最终 14/16）保留在
+[`PURE_CIM_EXPERIMENT_REPORT.md`](PURE_CIM_EXPERIMENT_REPORT.md)，只作为历史对照，
+不能与新的全返回行结果混用。
 
 以下是此前的软件与小预算真机历史基线：
 
@@ -207,41 +210,45 @@ block-row 候选，每 step 收集至少 \(N\) 个负样本的任务下界为
 大于 550 spins。当前 SDK 没有设备选择接口，结果记录也未返回可独立核实的平台
 资源型号，因此不能据此宣称具体“1000-bit 设备标签”已经确认。
 
-专用入口为 `scripts/run_real_cim_from_scratch.py`。下面是已完成的历史
-`blockwise-min` 主运行参数；它不是当前全返回行实现的新实验结果：
+专用入口为 `scripts/run_real_cim_from_scratch.py`。下面是最新全返回行主运行配置；
+重新执行时必须更换 run-id 和空输出目录：
 
 ```bash
 PYTHONPATH=src python scripts/run_real_cim_from_scratch.py \
   --confirm-remote \
-  --run-id purecim1000_main_20261128a \
+  --run-id NEW_ALLROWS_RUN \
   --cim-max-spins 1000 \
   --steps 20 \
-  --negative-samples 60 \
+  --negative-samples 1 \
+  --cim-sample-number 2000 \
   --onehot-penalty 8 \
   --matrix-scale 16 \
   --unary-scale 0.2 \
   --pairwise-scale 0.9 \
-  --maximum-submission-factor 2 \
-  --max-remote-tasks 160 \
-  --output outputs/train-cim-real-from-scratch-1000-main-20261128a
+  --learning-rate 0.03 \
+  --maximum-submission-factor 1 \
+  --max-remote-tasks 20 \
+  --seed 2026112901 \
+  --output outputs/NEW_ALLROWS_RUN
 ```
 
-历史运行完成 20 步、85 个真实任务、1,200 个 blockwise-min winner，训练墙钟时间
-2,354.77 s。当前全返回行估计器同样仍可能有偏；“纯 CIM 来源”和“大量 Sampling
-返回行”都不等于“精确 Boltzmann 采样”。最终纯 CIM MAP 推理命令为：
+最新运行完成 20 步、20 个真实任务，600,030 个 block-row 中 438,375 个 one-hot
+合法行全部进入负相；累计活跃训练墙钟 1,561.18 s。全返回行估计器仍可能有偏；
+“纯 CIM 来源”和“大量 Sampling 返回行”都不等于“精确 Boltzmann 采样”。最终
+纯 CIM MAP 推理命令为：
 
 ```bash
 PYTHONPATH=src python scripts/run_pure_cim_inference.py \
   --confirm-remote \
-  --checkpoint outputs/train-cim-real-from-scratch-1000-main-20261128a/model.pt \
-  --run-id purecimmap24n100_eval16_20261128b \
+  --checkpoint outputs/NEW_ALLROWS_RUN/model.pt \
+  --run-id NEW_ALLROWS_TEST \
   --puzzles 16 --clues 8 --samples 30 \
-  --suite-seed 20261129 --evaluation-seed 91300 \
+  --suite-seed 20261201 --evaluation-seed 91400 \
   --cim-max-spins 1000 --cim-sample-number 100 \
   --onehot-penalty 8 --matrix-scale 24 \
   --unary-scale 0 --pairwise-scale 0 \
   --max-remote-tasks 64 \
-  --output outputs/pure-cim-map-scale24-n100-eval16-20261128b
+  --output outputs/NEW_ALLROWS_TEST
 ```
 
 ## Kaiwu 真机负相
@@ -321,12 +328,13 @@ E_{\rm device}(x)=-x^\top Mx=E_I(s)-c'.
 - M5 软件/接口部分：Focused Gibbs、clue 精确消元、条件 CIM 编译、完整棋盘
   重建、同题 A/B 评测、Kaiwu 延迟连接、整数化、65-spin block、550-spin
   打包、逐块 MAP 与全返回行两种策略、任务预算、mock 与 CPU 退火接口测试。
-- M6 历史纯 CIM 主链路（旧 blockwise-min）：`K/B` 从零初始化，20 步的全部负相候选来自真实
-  `KaiwuBackend`；85 个训练任务均有矩阵/结果 hash、平台 task id 和提交/返回形状；
-  没有软件负相、Gibbs、SA、局部修复或 fallback。
+- M6 最新纯 CIM 全返回行主链路：`K/B/Adam` 从零初始化，20 步的全部负相来自
+  真实 `KaiwuBackend`；20 个训练任务、300 个扰动块、600,030 个 block-row 均有
+  完整审计，438,375 个 one-hot 合法行全部使用；没有软件负相、Gibbs、SA、局部
+  修复或 fallback。
 - M7 纯 CIM 条件推理：冻结最终模型、clue 消元、990-spin 提交和 energy-only 选择；
-  `scale=24`、Sampling 100 行的 4 题校准 smoke 为 4/4；冻结配置后的独立 16 题
-  主评测为 14/16，目标候选命中 15/16。
+  `scale=24`、Sampling 100 行的 4 题 validation 为 4/4；冻结配置后的独立 16 题
+  test 为 15/16，目标候选命中 15/16。
 
 当前证据边界：
 
@@ -338,5 +346,6 @@ E_{\rm device}(x)=-x^\top Mx=E_I(s)-c'.
 本次发现系统 HTTP/HTTPS 代理会让 Kaiwu 许可下载在 TLS 阶段失败；仅对 Kaiwu
 进程移除代理后，许可与任务提交恢复正常。只有实际走 `KaiwuBackend` 且通过完整
 任务证据校验的结果标为 `real-cim`，CPU SA 结果继续标为 `cim-simulator`。当前
-历史结果证明真实 CIM 负相训练链路可运行并能学出有效能量；当前全返回行方案尚需
-重新训练和报告。两种结果都不证明获得了精确 Boltzmann 采样。
+最新结果证明真实 CIM 全返回行负相训练链路可运行并能学出有效能量；完整报告见
+`PURE_CIM_ALL_ROWS_EXPERIMENT_REPORT.md`。新旧两种结果都不证明获得了精确
+Boltzmann 采样。
