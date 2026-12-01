@@ -390,6 +390,24 @@ def _validate_task_diagnostics(
             raise RuntimeError("blockwise-MAP sampler did not return the requested sample count")
         candidate_count = submitted
         discarded_valid = valid_candidates - samples_used
+        task_indices_raw = diagnostics.get("returned_sample_task_indices")
+        if not isinstance(task_indices_raw, list) or len(task_indices_raw) != samples_used:
+            raise RuntimeError(
+                "blockwise-MAP samples lack one aligned remote-task index per winner"
+            )
+        try:
+            task_indices = [int(value) for value in task_indices_raw]
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("returned sample task indices must be integers") from error
+        if any(value < 0 or value >= len(task_names) for value in task_indices):
+            raise RuntimeError("returned sample task index is outside the task journal")
+        if task_indices != sorted(task_indices):
+            raise RuntimeError("returned sample task indices are not in submission order")
+        task_sample_counts = np.bincount(
+            np.asarray(task_indices, dtype=np.int64), minlength=len(task_names)
+        )
+        if np.any(task_sample_counts > np.asarray(block_counts, dtype=np.int64)):
+            raise RuntimeError("a remote task contributed more winners than perturbation blocks")
 
     return {
         "tasks": len(task_names),
@@ -402,6 +420,9 @@ def _validate_task_diagnostics(
         "onehot_valid_candidates": valid_candidates,
         "negative_samples_used": samples_used,
         "discarded_valid_candidates": discarded_valid,
+        "returned_sample_task_clusters": (
+            len(set(task_indices)) if sampler_policy == "blockwise_map" else None
+        ),
         "all_valid_returned_rows_used": (
             sampler_policy == "all_returned" and discarded_valid == 0
         ),

@@ -481,6 +481,7 @@ class KaiwuPerturbAndMapSampler:
                 f"the {self.max_physical_spins}-spin device limit"
             )
         accepted: list[np.ndarray] = []
+        accepted_task_indices: list[int] = []
         submitted = 0
         shard = 0
         task_names: list[str] = []
@@ -494,10 +495,11 @@ class KaiwuPerturbAndMapSampler:
             self.inner_sample_number if self.candidate_policy == "all_returned" else 1
         )
         minimum_blocks = max(1, int(np.ceil(n_samples / candidates_per_block)))
+        raw_limit = minimum_blocks * self.maximum_submission_factor
         limit = (
-            blocks_per_task * self.maximum_submission_factor
+            int(np.ceil(raw_limit / blocks_per_task)) * blocks_per_task
             if self.fill_device_capacity
-            else minimum_blocks * self.maximum_submission_factor
+            else raw_limit
         )
         returned_rows_per_task: list[int] = []
         candidate_states_before_onehot = 0
@@ -659,6 +661,8 @@ class KaiwuPerturbAndMapSampler:
                     binary[valid], energy.n_variables, energy.n_values
                 )
                 accepted.extend(decoded)
+                if self.candidate_policy == "blockwise_map":
+                    accepted_task_indices.extend([shard] * len(decoded))
             submitted += block_count
             submitted_blocks_per_task.append(block_count)
             task_names.append(task_name)
@@ -680,6 +684,11 @@ class KaiwuPerturbAndMapSampler:
             else accepted[:n_samples]
         )
         states = np.asarray(retained, dtype=np.int64)
+        retained_task_indices = (
+            accepted_task_indices[: len(states)]
+            if self.candidate_policy == "blockwise_map"
+            else []
+        )
         real_hardware_backend = type(self.backend) is KaiwuBackend
         diagnostics: dict[str, Any] = {
             "sampler": (
@@ -703,6 +712,7 @@ class KaiwuPerturbAndMapSampler:
             "returned_samples": len(states),
             "candidate_policy": self.candidate_policy,
             "all_returned_samples_used": self.candidate_policy == "all_returned",
+            "returned_sample_task_indices": retained_task_indices,
             "submitted_perturbations": submitted,
             "returned_rows_per_task": returned_rows_per_task,
             "candidate_states_before_onehot": candidate_states_before_onehot,

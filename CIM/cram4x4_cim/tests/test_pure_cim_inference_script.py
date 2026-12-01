@@ -83,6 +83,10 @@ def _task_diagnostics(
         "invalid_encoding_policy": "reject_and_resubmit",
         "requested_samples": requested_samples,
         "submitted_perturbations": block_count,
+        "returned_samples": requested_samples,
+        "returned_sample_task_indices": (
+            [] if candidate_policy == "all_returned" else [0] * requested_samples
+        ),
         "onehot_valid_rate": 1.0,
         "tasks": 1,
         "cumulative_remote_tasks": cumulative_tasks,

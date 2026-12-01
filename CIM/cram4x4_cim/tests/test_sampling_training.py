@@ -244,6 +244,101 @@ class SamplingAndTrainingTests(unittest.TestCase):
         self.assertEqual(batch.diagnostics["sudoku_valid_rate"], 0.0)
         self.assertEqual(len(backend.requests), 2)
 
+    def test_blockwise_map_can_span_multiple_full_tasks(self):
+        def callback(request):
+            blocks = request.matrix.shape[0] // 65
+            categorical_zero = np.tile(
+                np.array([1, -1, -1, -1], dtype=np.int8), 16
+            )
+            raw_block = np.concatenate(
+                (categorical_zero, np.array([1], dtype=np.int8))
+            )
+            return np.tile(np.tile(raw_block, blocks), (10, 1))
+
+        backend = FakeCIMBackend(callback)
+        sampler = KaiwuPerturbAndMapSampler(
+            backend,
+            matrix_scale=16.0,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+            max_physical_spins=1000,
+            requested_device_profile="spqc-1000",
+            fill_device_capacity=True,
+            maximum_submission_factor=1,
+            maximum_remote_tasks=2,
+        )
+        batch = sampler.sample(
+            CRAM4x4().to_categorical(),
+            20,
+            1.0,
+            np.random.default_rng(23),
+        )
+
+        self.assertEqual(batch.states.shape, (20, 16))
+        self.assertEqual(len(backend.requests), 2)
+        self.assertEqual(
+            [request.matrix.shape for request in backend.requests],
+            [(975, 975), (975, 975)],
+        )
+        self.assertEqual(batch.diagnostics["submitted_perturbations"], 30)
+        self.assertEqual(batch.diagnostics["discarded_valid_candidates"], 10)
+        self.assertEqual(batch.diagnostics["tasks"], 2)
+        self.assertEqual(
+            batch.diagnostics["returned_sample_task_indices"],
+            [0] * 15 + [1] * 5,
+        )
+
+    def test_blockwise_task_indices_stay_aligned_after_rejection_and_truncation(self):
+        calls = 0
+
+        def callback(request):
+            nonlocal calls
+            blocks = request.matrix.shape[0] // 65
+            if calls == 0:
+                # All-zero binary groups violate one-hot, so every winner from
+                # the first remote task must be rejected and replaced.
+                raw_block = np.concatenate(
+                    (np.full(64, -1, dtype=np.int8), np.array([1], dtype=np.int8))
+                )
+            else:
+                categorical_zero = np.tile(
+                    np.array([1, -1, -1, -1], dtype=np.int8), 16
+                )
+                raw_block = np.concatenate(
+                    (categorical_zero, np.array([1], dtype=np.int8))
+                )
+            calls += 1
+            return np.tile(np.tile(raw_block, blocks), (10, 1))
+
+        backend = FakeCIMBackend(callback)
+        sampler = KaiwuPerturbAndMapSampler(
+            backend,
+            matrix_scale=16.0,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+            max_physical_spins=1000,
+            requested_device_profile="spqc-1000",
+            fill_device_capacity=True,
+            maximum_submission_factor=3,
+            maximum_remote_tasks=3,
+        )
+        batch = sampler.sample(
+            CRAM4x4().to_categorical(),
+            20,
+            1.0,
+            np.random.default_rng(24),
+        )
+
+        self.assertEqual(batch.states.shape, (20, 16))
+        self.assertEqual(len(backend.requests), 3)
+        self.assertEqual(batch.diagnostics["submitted_perturbations"], 45)
+        self.assertEqual(batch.diagnostics["onehot_invalid_candidates"], 15)
+        self.assertEqual(batch.diagnostics["discarded_valid_candidates"], 10)
+        self.assertEqual(
+            batch.diagnostics["returned_sample_task_indices"],
+            [1] * 15 + [2] * 5,
+        )
+
     def test_fake_cim_diagnostics_cannot_claim_hardware_evidence_or_postprocessing(self):
         """A fake backend must be auditable and must never masquerade as pure real CIM."""
 

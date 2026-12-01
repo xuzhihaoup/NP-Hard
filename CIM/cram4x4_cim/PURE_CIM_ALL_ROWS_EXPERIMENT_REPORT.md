@@ -1,8 +1,10 @@
 # 4×4 CRAM：真实 CIM 全返回行负相训练与条件推理实验
 
-**实验日期：** 2026-11-29 至 2026-11-30
+**实验日期：** 2026-11-29 至 2026-12-01
 
 **训练运行：** `allrows_lr030_sweep_20261129a`
+
+**扰动概率推理运行：** `allrows_pertprob_val1_r3000_20261201a`
 
 **最终模型 SHA-256：** `a3b401500275522f415877d05c69d2c8a3db101607450809ff1d43ce75eef169`
 
@@ -38,9 +40,14 @@
 | 4 题 validation | **4 / 4** |
 | 16 题固定 test | **15 / 16（93.75%）** |
 | test 中目标至少进入一次候选 | **15 / 16** |
+| 扰动概率实验 | 1 题，3,000 个独立扰动 winner |
+| 扰动概率实验真实 CIM 任务 | 100 |
+| 扰动概率实验目标频率 / 精确条件概率 | **0.9667% / 2.1287%** |
 
 结论是：`all_returned` 的真实 CIM 负相足以在这个 4×4 proof-of-concept 上学出
-有效的数独能量，并通过真实 CIM 条件推理达到 15/16。20 步已经足够形成一个可用
+有效的数独能量，并通过真实 CIM 条件推理达到 15/16。新增的扰动概率实验表明，
+factor perturb-and-MAP 能把目标解排成经验众数，但当前尺度下的概率校准仍与精确
+条件 Boltzmann 分布有明显差距。20 步已经足够形成一个可用
 的冻结评测 checkpoint，但还没有达到数值收敛平台；第 20 步后相对更新仍为
 4.596%，离线 pseudo-NLL 仍在明显下降，且仍有 20/4,608 个单格条件排序错误。
 
@@ -197,6 +204,17 @@ one-hot 合法状态。
 约 30,000 个 block-row。
 
 最终模型的离线映射审计最大绝对误差为：
+Categorical：
+x_i = 3
+
+QUBO：
+y_i = [0, 0, 1, 0]
+
+Ising：
+s_i = [-1, -1, +1, -1]
+
+参考自旋取 r=+1：
+[t_i, r] = [-1, -1, +1, -1, +1]
 
 | 恒等关系 | 最大绝对误差 |
 |---|---:|
@@ -361,9 +379,13 @@ factor-Gumbel 扰动是 300 个。若未来需要“每个扰动等权”，应�
 7. 得到 30 个完整棋盘候选，再用学得的浮点 CRAM 能量选最低者作为输出；
 8. 最后才用 Sudoku validator 统计是否正确，validator 不参与候选选择。
 
-本次推理设置 `unary_scale=0`、`pairwise_scale=0`，所以 30 个 block 是同一条件能量
+第 11 节最终 test 的推理设置 `unary_scale=0`、`pairwise_scale=0`，所以 30 个 block 是同一条件能量
 问题的 30 个零扰动并行 MAP replicas，不应称作 30 个独立 Gumbel 扰动。候选差异
 来自 CIM 返回差异。每个副本内部仍利用全部 100 行寻找其最低整数能量状态。
+
+第 12 节另外运行了非零扰动概率实验：每个 block 独立生成 factor-Gumbel 扰动，
+每个 block 的 MAP winner 只投一票，不再对全部 winner 做最终能量重排。两种推理
+协议回答的问题不同，不能混用 15/16 的 MAP 准确率与扰动 winner 的经验频率。
 
 推理的完整配置为：
 
@@ -379,6 +401,34 @@ factor-Gumbel 扰动是 300 个。若未来需要“每个扰动等权”，应�
 | Gumbel scales | 0 / 0 |
 | final selection | learned energy only |
 | Sudoku oracle in selection | false |
+
+### 9.1 零扰动单批推理 GIF
+
+![零扰动真实 CIM 单批推理流程](artifacts/pure-cim-zero-perturbation-inference-flow.gif)
+
+GIF 使用最终 test 的 case 8 离线重放真实证据：题面为
+`21../.31./32.1/.4..`，一次真实任务返回 `(100,990)`，远程任务耗时
+`28.676 s`。30 个 block winner 中有 7 种棋盘；正确棋盘出现 12 次、浮点
+CRAM 能量为 `-19.335919`，最常见的错误棋盘出现 13 次、能量为
+`-18.982218`。所以本例清楚展示了最终结果来自浮点能量 `argmin`，而不是多数投票
+或 Sudoku validator。
+
+动画严格保持真实接口边界：等待期间棋盘不逐格变化，`(100,990)` 在任务结束后整批
+出现；播放时间经过压缩，不代表 CIM 内部连续动力学。渲染脚本只读取已保存的模型、
+`results.json` 和原始真机 checkpoint，校验模型能量、原始返回 shape 与哈希，不调用
+SDK 或网络。可复现命令为：
+
+```bash
+cd CIM/cram4x4_cim
+PYTHONPATH=src python scripts/render_pure_cim_inference_flow_gif.py
+```
+
+对应文件：
+
+- `artifacts/pure-cim-zero-perturbation-inference-flow.gif`：完整流程动画；
+- `artifacts/pure-cim-zero-perturbation-inference-flow.png`：最终画面；
+- `artifacts/pure-cim-zero-perturbation-inference-flow.json`：数据来源、候选能量和哈希；
+- `scripts/render_pure_cim_inference_flow_gif.py`：fail-closed 离线渲染脚本。
 
 ## 10. 验证集和测试集如何构造
 
@@ -450,7 +500,139 @@ difference        = -0.28782689
 所以证据也不支持把模型称为唯一原因。15 道目标命中的题都由 energy-only selector
 正确选出，因此本次 test 没有“目标已在候选、最后排序却选错”的案例。
 
-## 12. 关键审计证据
+## 12. 扰动推理的概率估计
+
+### 12.1 估计对象和“一票”的定义
+
+为补上零扰动 MAP test 没有回答的概率问题，本实验固定 validation case 0，使用
+冻结的 step-20 模型，重新运行 \(R=3000\) 个非零 factor-Gumbel 扰动问题。经验
+分布定义为：
+
+\[
+\widehat q_R(x)
+=
+\frac1R\sum_{r=1}^{R}\mathbf 1[\widehat x_r=x].
+\]
+
+这里一个概率样本 \(\widehat x_r\) 的完整口径是：
+
+1. 为一个 33-spin 条件问题独立生成一份 factor-Gumbel 扰动；
+2. 真实 CIM 对该 block 返回 100 个内部搜索行；
+3. 只取该 block 中整数 Ising 能量最低的行作为 winner；
+4. 一个 one-hot 合法 winner 投一票，重复 winner 保留重复票数；
+5. one-hot 非法 winner 会被拒绝，并提交新的独立扰动补足票数；
+6. 概率直方图直接统计全部 winner，不再从 3000 个 winner 中挑浮点 CRAM 能量
+   最低者。
+
+若同一个 block 的返回行出现并列最低整数能量，实现会在这些最低行中随机选择一行；
+重复返回行会影响并列时的抽中权重。这是当前 winner 定义的一部分。
+
+因此，100 个内部返回行只是寻找一个扰动问题 MAP 的搜索预算，不是 100 个概率
+样本；概率样本数是独立扰动 block 数 3000。现有 runner 仍会为了兼容普通推理而
+写出一个 `energy_only` 最终 `output`，但该输出没有参与概率直方图。
+
+严格地说，本节估计的是：
+
+\[
+q_{\text{perturb-MAP}}
+\bigl(x\mid \text{winner 的 one-hot 编码合法}\bigr),
+\]
+
+而不是已经证明精确的 Boltzmann 采样分布。
+
+| 参数 | 值 |
+|---|---:|
+| puzzle / target | `2....1.21.3.43.1` / `2413314212344321` |
+| clues / free cells | 8 / 8 |
+| 独立扰动 winner | 3,000 |
+| 每个 block 的内部 Sampling 行 | 100 |
+| 每任务 block 数 / spins | 30 / 990 |
+| 真实 CIM 任务 | 100 |
+| temperature | 1 |
+| one-hot penalty | 8 |
+| matrix scale | 16 |
+| unary / pairwise Gumbel scale | 0.2 / 0.9 |
+
+### 12.2 精确条件分布
+
+8 个自由格共有 \(4^8=65{,}536\) 个 categorical 状态。本节对它们全部精确枚举：
+
+\[
+p_\theta(x_F\mid c)
+=
+\frac{\exp[-E_\theta(x_F,c)/T]}
+{\sum_{x'_F\in\{1,2,3,4\}^8}\exp[-E_\theta(x'_F,c)/T]}.
+\]
+
+分母包含所有 65,536 个状态，包括违反数独规则但 one-hot 合法的状态，不能只在
+合法数独终盘上归一化。该题只有一个合法终盘，所以“数独合法概率质量”和“目标解
+概率”数值相同。
+
+### 12.3 真实 CIM 结果
+
+100 个任务均成功，每个任务贡献 30 个扰动 block；3000 个 winner 全部 one-hot
+合法，没有补采、没有丢弃合法 winner。完整直方图中有 1792 个不同状态。
+
+| 指标 | 结果 |
+|---|---:|
+| 请求 / 返回 winner | 3,000 / 3,000 |
+| 提交扰动 block | 3,000 |
+| one-hot 合法 / 非法 | 3,000 / 0 |
+| 被截断的额外合法 winner | 0 |
+| 不同状态数 | 1,792 |
+| 经验 entropy（nats） | 7.182837 |
+| 经验 inverse-Simpson 状态数 | 793.931 |
+| 目标命中 | 29 / 3,000 |
+| 目标经验概率 \(\widehat q_R\) | **0.009667（0.9667%）** |
+| 目标 task-cluster bootstrap 95% 区间 | **[0.006000, 0.013667]** |
+| 目标精确条件概率 \(p_\theta\) | **0.021287（2.1287%）** |
+| 目标精确概率排名 | 1 / 65,536 |
+| 经验众数 / 精确众数 | 均为目标 `2413314212344321` |
+| 经验 / 精确数独合法质量 | 0.009667 / 0.021287 |
+| total variation | 0.549583 |
+| Jensen-Shannon（nats） | 0.264709 |
+| unary / pair marginal MAE | 0.046793 / 0.015782 |
+| 经验 / 精确平均能量 | -14.051652 / -14.658039 |
+| 平均能量误差 | +0.606387 |
+| 活跃墙钟 / SDK 任务累计 | 3397.507 s / 3369.747 s |
+
+由于 65,536 个状态远多于 3000 票，即使从精确 \(p_\theta\) 理想独立采样，有限
+样本 TV 和 JS 也不会接近零。为避免把这个不可避免的稀疏误差误判成硬件偏差，下面
+用相同 \(R=3000\) 从精确分布做 500 次 multinomial Monte Carlo，给出理想有限样本
+的中位数和 95% 区间：
+
+| 指标 | CIM 扰动 winner | 理想有限样本中位数 [95% 区间] |
+|---|---:|---:|
+| target / valid probability | 0.009667 | 0.021333 [0.016825, 0.026667] |
+| unique states | 1,792 | 1,581 [1,539, 1,627.525] |
+| inverse-Simpson | 793.931 | 429.389 [383.171, 481.679] |
+| entropy（nats） | 7.182837 | 6.876636 [6.825183, 6.927217] |
+| total variation | 0.549583 | 0.449356 [0.440058, 0.458722] |
+| Jensen-Shannon（nats） | 0.264709 | 0.219086 [0.214240, 0.224280] |
+| unary marginal MAE | 0.046793 | 0.005317 [0.003704, 0.007332] |
+| pair marginal MAE | 0.015782 | 0.002850 [0.002417, 0.003460] |
+| absolute energy-mean error | 0.606387 | 0.024381 [0.001557, 0.090031] |
+
+### 12.4 结果怎么解释
+
+这次新增实验回答了两个不同问题：
+
+- **排序有效：** 目标解同时是经验众数和精确条件分布众数，说明扰动推理保留了
+  最重要的低能状态排序；
+- **概率尚未校准：** 目标经验概率只有精确概率的约 45.4%，且低于理想有限样本
+  95% 区间；TV、JS、边缘矩误差和平均能量误差也全部高于同样样本数的理想基线。
+
+因此不能把当前 `unary_scale=0.2`、`pairwise_scale=0.9` 的 factorized
+perturb-and-MAP 输出称为精确 \(T=1\) Boltzmann 样本。误差包含 factorized Gumbel
+近似、整数矩阵量化和 CIM 对每个扰动问题的近似 MAP 求解。100 个远程任务各包含
+30 个 block，block 之间虽然使用独立扰动，仍可能存在任务内相关；目标概率区间因此
+按任务 cluster bootstrap，而不是把 3000 票简单视为完全独立 Bernoulli。
+
+本节只用一题做校准审计，足以证明“非零扰动概率估计”链路已经实际运行，但不能
+替代多题、多随机种子和扰动尺度扫描。当前最直接的下一步是用 validation 调整
+Gumbel 尺度，使能量均值和 unary/pair 边缘矩接近精确分布，再冻结尺度评测新题。
+
+## 13. 关键审计证据
 
 | 证据 | 路径 | SHA-256 |
 |---|---|---|
@@ -462,6 +644,10 @@ difference        = -0.28782689
 | step 10 validation | `outputs/pure-cim-allrows-val-step10-20261130a/results.json` | `fd8ed73c08d7273502ec461dd42670616537ebfd0f4466f9e46c699e0e03f0bb` |
 | step 20 validation | `outputs/pure-cim-allrows-val-step20-20261130a/results.json` | `130da0bc3c2f4c1610ae2dd50f3d36c3223ae7638ef764be518e9eeab6d3a791` |
 | 16 题 test | `outputs/pure-cim-allrows-test16-20261130a/results.json` | `d358aef2ad95402fe1bcf08899b67b211fbd9f83accf12c626b3a27e58caa289` |
+| 扰动概率推理原始任务证据 | `outputs/pure-cim-allrows-pertprob-val1-r3000-20261201a/results.json` | `969a1ecb4410ea2f230d8d95de6539624482c1080e0b8d6b42f59e054911fc3d` |
+| 扰动概率完整统计 | `outputs/pure-cim-allrows-pertprob-val1-r3000-20261201a/probability_estimate.json` | `a455287d213118247d958ff268da45c10b27ac4038ba30bcee2a3d727510ae24` |
+| 扰动概率逐状态表 | `outputs/pure-cim-allrows-pertprob-val1-r3000-20261201a/probabilities.csv` | `77c09ccd34837e8f7fe42491c34edf2862772e870f027ebc97d79ccd72066e7c` |
+| 扰动概率独立报告 | `outputs/pure-cim-allrows-pertprob-val1-r3000-20261201a/PROBABILITY_REPORT.md` | `0d38c3a646d5db7fc5ebfd8b87aa2f834dd285381cfc3822bb9e9a2e91a63c9b` |
 
 最终 K/B typed-array SHA-256 为：
 
@@ -479,7 +665,7 @@ ebdb20408dd81c50d0c431b70c710dbb8cfdeef054242e78607d0e66fab90d7d
 审计会验证请求 2000、实际 2001 的情况，逐 block 计数守恒和频数/整数能量统计的
 数学可实现性，并将最终 compact/snapshot 与 `checkpoints/step_0019.pt` 精确绑定。
 
-## 13. 复现命令
+## 14. 复现命令
 
 真实运行需要私密许可环境。不要把许可值写进命令、报告或 Git：
 
@@ -549,15 +735,52 @@ PYTHONPATH=src python scripts/audit_pure_cim_model.py \
   --max-remote-tasks 64
 ```
 
-## 14. 最终结论
+新增的真实 CIM 扰动概率推理配置如下。1000-spin 每个任务装 30 个 33-spin block，
+正常需要 100 个任务；200 是包含 one-hot 非法 winner 补采的显式上限：
 
-这次实验完成了从零初始化、真实 CIM 全返回行负相、真实 CIM 条件推理和独立固定
-test 的闭环。最重要的结果不是“从 10 行改成更多行”这么简单，而是负相估计器
+```bash
+/home/aaa/EBM/BM/.venv-kaiwu/bin/python \
+  scripts/run_pure_cim_inference.py \
+  --confirm-remote \
+  --checkpoint outputs/train-cim-allrows-lr030-sweep-20261129a/model.pt \
+  --run-id allrows_pertprob_val1_r3000_20261201a \
+  --output outputs/pure-cim-allrows-pertprob-val1-r3000-20261201a \
+  --puzzles 1 --clues 8 \
+  --suite-seed 20261128 --evaluation-seed 91600 \
+  --samples 3000 --temperature 1 \
+  --cim-max-spins 1000 --cim-sample-number 100 \
+  --onehot-penalty 8 --matrix-scale 16 \
+  --unary-scale 0.2 --pairwise-scale 0.9 \
+  --maximum-submission-factor 2 \
+  --max-remote-tasks 200 \
+  --poll-seconds 5 --timeout-seconds 1800 \
+  --max-network-attempts 20
+```
+
+真机完成后，用下面的离线命令重新计算精确分布、有限样本基线、cluster bootstrap、
+JSON、CSV 和 Markdown。该命令不会再提交真机任务：
+
+```bash
+PYTHONPATH=src python scripts/analyze_perturbed_probability.py \
+  --results outputs/pure-cim-allrows-pertprob-val1-r3000-20261201a/results.json \
+  --seed 20261201 \
+  --baseline-replicates 500 \
+  --cluster-replicates 10000
+```
+
+## 15. 最终结论
+
+这次实验完成了从零初始化、真实 CIM 全返回行负相、真实 CIM 条件推理、独立固定
+test，以及非零扰动 winner 概率估计的闭环。最重要的训练结果不是“从 10 行改成
+更多行”这么简单，而是负相估计器
 已经真正保留硬件 Sampling 的经验频率：2000/2001 行全部展开，重复状态保留，
 438,375 个 one-hot 合法 block-row 全部进入参数更新，合法行丢弃数为 0。
 
 在这一口径下，模型从零训练 20 步后取得 15/16 的固定条件推理准确率。学习率
 0.03 是所测三个值中的最佳短程选择；20 步已足以证明方法可行，但优化还未收敛。
-下一阶段最有价值的实验是：在不触碰当前 test 的前提下，用新 validation 比较
+新增概率审计进一步表明：目标解排名正确并成为扰动 winner 的经验众数，但当前
+0.2/0.9 扰动尺度的概率分布没有校准到精确条件 Boltzmann 分布。下一阶段最有价值
+的实验是：先在 validation 上按能量均值和边缘矩校准扰动尺度，再在不触碰当前
+test 的前提下，用新 validation 比较
 20/30/40 步和多条硬件重复轨迹，同时对“按有效行池化”与“每扰动块等权”做消融。
 这会直接回答继续训练能否修复剩余条件排序错误，以及分布估计对 block 权重的敏感性。
