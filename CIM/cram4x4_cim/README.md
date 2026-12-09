@@ -9,6 +9,18 @@
 - categorical Gibbs 软件负相基线；
 - 可选 Kaiwu factor-perturbed Sampling 全返回行近似负相。
 
+完整的方法、数学推导、真机训练/推理协议、关键张量维度和代码架构见
+[`CIM_METHOD_AND_CODE_ARCHITECTURE.md`](CIM_METHOD_AND_CODE_ARCHITECTURE.md)。最新真实
+CIM 实验数字与审计证据见
+[`PURE_CIM_ALL_ROWS_EXPERIMENT_REPORT.md`](PURE_CIM_ALL_ROWS_EXPERIMENT_REPORT.md)。
+int8 零点保持映射的全状态穷举、16 题复核和 D=9 压力实验见
+[`ZERO_PRESERVING_QUANTIZATION_EXPERIMENT_REPORT.md`](ZERO_PRESERVING_QUANTIZATION_EXPERIMENT_REPORT.md)。
+六个 936-spin Kaiwu 真机任务、每条件 144,000 个全返回行样本的分布验证见
+[`REAL_ZERO_PRESERVING_QUANTIZATION_EXPERIMENT_REPORT.md`](REAL_ZERO_PRESERVING_QUANTIZATION_EXPERIMENT_REPORT.md)。
+5000 个独立 factor-Gumbel 扰动、66 个真实 CIM 任务、4096 态逐块精确 MAP 审计及
+exact/CIM 分布对比图见
+[`REAL_PERTURBED_CIM_DISTRIBUTION_REPORT.md`](REAL_PERTURBED_CIM_DISTRIBUTION_REPORT.md)。
+
 ## 当前实现
 
 ```text

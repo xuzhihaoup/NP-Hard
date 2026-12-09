@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "run_id": "cram9x9_cont_s48_l1_lr001_20261203a",
+  "incident_id": "step3-sdk-result-delivery-stall-20261203",
+  "incident_type": "sdk-result-delivery-stall",
+  "observed_utc": "2026-12-03T02:30:08+00:00",
+  "description": "At step 3 repeat 0 task 2, Kaiwu reported the remote task completed but the SDK call stalled before saving its result. The local process was stopped and the exact run resumed from durable step 2 with the same run ID, task names, matrices, RNG state, and SDK checkpoint directory. Slots 0 and 1 were taken over from local SDK checkpoints; slot 2 retrieved the already-completed remote result without a second submission.",
+  "last_durable_checkpoint": {
+    "step": 2,
+    "sha256": "c8aed5ebf4766144472d96b5555113e7c3a4367edc208708970aa713379b1b3e"
+  },
+  "affected_slots": [
+    {
+      "stem": "step_0003_repeat_000_task_0000",
+      "classification": "local-checkpoint-takeover",
+      "task_name": "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0000_d38243fc1aad",
+      "matrix_sha256": "d38243fc1aad6d5211449b2efa578d7dc56fce72bf9977d86beb38079c1583c5",
+      "result_sha256": "0666067d4a31023df6be35b7ed6491d70662379b615a1edd72c2b1ffb2c8d293",
+      "checkpoint_result_files": [
+        "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0000_d38243fc1aad_cd1106a3a87529274162c0599f5dbd8f_results.pkl"
+      ],
+      "checkpoint_matrix_hashes": [
+        "cd1106a3a87529274162c0599f5dbd8f"
+      ],
+      "checkpoint_file_sha256": {
+        "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0000_d38243fc1aad_cd1106a3a87529274162c0599f5dbd8f_results.pkl": "2729837132df2c7f63a0f6f4cdbf593219d9a2c2a3af459cd0feac2f6a747809"
+      },
+      "pre_restart_evidence": {
+        "observed_utc": "2026-12-03T02:30:08+00:00",
+        "input_file_sha256": "329b91aa2b5fde8a52f5cce51a7726ff9df9dd84ffe9cb984aed48296b7c3b40",
+        "schedule_file_sha256": "9299da63a6aae878233eccef4af624d28e70440cae6d1acd7226f7f0d3f5f0cc",
+        "task_record_existed": true,
+        "raw_file_existed": true,
+        "sdk_checkpoint_existed": true,
+        "raw_file_sha256": "1f288157f94e94b6d9245f1499b7381d9a81a087b863d868474125cfe4e4a03d",
+        "original_task_record_sha256": "e984533b903f9802bbe27b744721366856087c462ccead56ee57129bda9d37aa",
+        "reconstructed_original_record_path": "/home/aaa/EBM/NP/CIM/cram9x9_cim/incidents/step3-sdk-result-delivery-stall-20261203/pre_restart/task_records/step_0003_repeat_000_task_0000.json",
+        "reconstructed_original_record_sha256": "e984533b903f9802bbe27b744721366856087c462ccead56ee57129bda9d37aa"
+      }
+    },
+    {
+      "stem": "step_0003_repeat_000_task_0001",
+      "classification": "local-checkpoint-takeover",
+      "task_name": "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0001_6cab1aa78d7a",
+      "matrix_sha256": "6cab1aa78d7a10e2c08cf42f9b9cff853721ce5224b7cff5bfb4fea30ff68851",
+      "result_sha256": "149b6cb0770552b0e59a937f2a2ebf26e4c6ae4d3797c70cad82aa40897bc6d9",
+      "checkpoint_result_files": [
+        "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0001_6cab1aa78d7a_6f1fe26eea2124ddbac5399edb380f35_results.pkl"
+      ],
+      "checkpoint_matrix_hashes": [
+        "6f1fe26eea2124ddbac5399edb380f35"
+      ],
+      "checkpoint_file_sha256": {
+        "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0001_6cab1aa78d7a_6f1fe26eea2124ddbac5399edb380f35_results.pkl": "af7c464e6eec7fa796e7dffac3f5f7ee51417542bb0eb869c3926ae78fc441e3"
+      },
+      "pre_restart_evidence": {
+        "observed_utc": "2026-12-03T02:30:08+00:00",
+        "input_file_sha256": "cdfd36a046ebb552c6bb3c17fe8f990f5566d11eca799bdff2edd6033d15ba5d",
+        "schedule_file_sha256": "9299da63a6aae878233eccef4af624d28e70440cae6d1acd7226f7f0d3f5f0cc",
+        "task_record_existed": true,
+        "raw_file_existed": true,
+        "sdk_checkpoint_existed": true,
+        "raw_file_sha256": "2f7caefb5a34f09c98a5ae59edab4a86c81715a503881e81ae0e8ae37c988b6a",
+        "original_task_record_sha256": "e691f9e20be652da1dbfe7291aa25abf5cf7adb7a28ccf705eebf2efa1a0b8b3",
+        "reconstructed_original_record_path": "/home/aaa/EBM/NP/CIM/cram9x9_cim/incidents/step3-sdk-result-delivery-stall-20261203/pre_restart/task_records/step_0003_repeat_000_task_0001.json",
+        "reconstructed_original_record_sha256": "e691f9e20be652da1dbfe7291aa25abf5cf7adb7a28ccf705eebf2efa1a0b8b3"
+      }
+    },
+    {
+      "stem": "step_0003_repeat_000_task_0002",
+      "classification": "remote-completed-result-retrieval",
+      "task_name": "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0002_1cb1fc998f99",
+      "matrix_sha256": "1cb1fc998f99fa2f83abb47af098836e26921fa7107bf98218c5c6d1417e2d3b",
+      "result_sha256": "204113aa6961c2b37e9505c94f048a3210bb6c4e5b7446dfe02ebf59390f7be2",
+      "checkpoint_result_files": [
+        "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0002_1cb1fc998f99_50c33591d8f6733efdd040947214a542_results.pkl"
+      ],
+      "checkpoint_matrix_hashes": [
+        "50c33591d8f6733efdd040947214a542"
+      ],
+      "checkpoint_file_sha256": {
+        "cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0002_1cb1fc998f99_50c33591d8f6733efdd040947214a542_results.pkl": "46f0ed4da8e66526c5e15868624a5714aa2562ad17e72985cf72f93388e7940b"
+      },
+      "pre_restart_evidence": {
+        "observed_utc": "2026-12-03T02:30:08+00:00",
+        "input_file_sha256": "8dc3731391d2ca6a13f6fbc77ad44af9f047d4af09b3921d2318ce298d97c82b",
+        "schedule_file_sha256": "9299da63a6aae878233eccef4af624d28e70440cae6d1acd7226f7f0d3f5f0cc",
+        "task_record_existed": false,
+        "raw_file_existed": false,
+        "sdk_checkpoint_existed": false,
+        "remote_status": "completed",
+        "remote_completed_observed_utc": "2026-12-03T02:20:30+00:00"
+      }
+    }
+  ]
+}

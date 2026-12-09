@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "created_utc": "2026-12-03T01:36:58.909497+00:00",
+  "policy": "stable solution-level union; keep first occurrence",
+  "sources": [
+    {
+      "path": "/home/aaa/EBM/NP/data/frm/split/train-s0.npz",
+      "sha256": "2c5d1c8d0e462dfedb0d9c824a1239aeb145e77d1c05342877e982d25076930c",
+      "rows": 1000
+    },
+    {
+      "path": "/home/aaa/EBM/NP/data/frm/split/train-s1.npz",
+      "sha256": "db92bf226ce42bde47435b5ad27e653d3680140fd63c85ae748ec0dc30082afb",
+      "rows": 1000
+    },
+    {
+      "path": "/home/aaa/EBM/NP/data/frm/split/train-s2.npz",
+      "sha256": "4d5d1fe725944a3e2ea15f52bfe7ba708cb2beb034d6cd3f1e1d985595ad9c0d",
+      "rows": 1000
+    }
+  ],
+  "source_rows_total": 3000,
+  "unique_rows": 2997,
+  "duplicates_removed": 3,
+  "output": "/home/aaa/EBM/NP/data/frm/continuation/train-s012-unique.npz",
+  "output_sha256": "39b1ac8f3c5eb3febbb7f289690cb9d11a1006237b8b50b37d2cc6ae14cad4a9",
+  "solutions_sha256": "4a72f2abe2d72089b29cc652cc7758d64fef960cbaa143871c89ac6a5a8c1a57",
+  "source_file_index_sha256": "5097a8061e3618e9717a3ee9116d2d06507fe591815b6c0f30a7dd5c1fe9cc3b",
+  "source_row_index_sha256": "84a6836b4090c5480fd725401f20a5bf6049f33cb73a4194254d50fa1c45ade8"
+}

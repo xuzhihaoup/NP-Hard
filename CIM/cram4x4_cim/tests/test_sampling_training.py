@@ -3,6 +3,7 @@ from unittest.mock import patch
 import tempfile
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -13,6 +14,7 @@ from cram4x4_cim.kaiwu_backend import (
     KaiwuBackend,
     KaiwuCredentialsError,
     KaiwuPerturbAndMapSampler,
+    checkpoint_matrix_hashes,
     collect_blockwise_samples,
     normalize_spin_result,
     pack_blocks,
@@ -185,6 +187,68 @@ class SamplingAndTrainingTests(unittest.TestCase):
         with patch.dict("os.environ", {}, clear=True):
             with self.assertRaises(KaiwuCredentialsError):
                 backend._connect()
+
+    def test_checkpoint_matrix_hashes_reads_new_and_legacy_evidence(self):
+        expected = ["matrix-md5"]
+        self.assertEqual(
+            checkpoint_matrix_hashes({"checkpoint_matrix_hashes": expected}),
+            expected,
+        )
+        self.assertEqual(
+            checkpoint_matrix_hashes(
+                {"platform_task_ids_from_checkpoint": expected}
+            ),
+            expected,
+        )
+        self.assertEqual(
+            checkpoint_matrix_hashes(
+                {
+                    "checkpoint_matrix_hashes": expected,
+                    "platform_task_ids_from_checkpoint": expected,
+                }
+            ),
+            expected,
+        )
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            checkpoint_matrix_hashes(
+                {
+                    "checkpoint_matrix_hashes": ["new"],
+                    "platform_task_ids_from_checkpoint": ["legacy"],
+                }
+            )
+
+    def test_backend_records_checkpoint_suffix_as_matrix_hash_not_task_id(self):
+        matrix = np.array([[0, 3], [3, 0]], dtype=np.int16)
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint_dir = Path(directory)
+
+            class FakeOptimizer:
+                def __init__(self, **kwargs):
+                    self.task_name = kwargs["task_name"]
+
+                def solve(self, submitted, **kwargs):
+                    del submitted, kwargs
+                    suffix = "deterministic-matrix-hash"
+                    (checkpoint_dir / f"{self.task_name}_{suffix}_results.pkl").touch()
+                    return np.ones((10, 2), dtype=np.int8)
+
+            backend = KaiwuBackend(checkpoint_dir=checkpoint_dir)
+            backend._kw = SimpleNamespace(
+                cim=SimpleNamespace(CIMOptimizer=FakeOptimizer)
+            )
+            backend._task_mode = SimpleNamespace(SAMPLING="sampling")
+            backend.solve(CIMRequest(matrix, "independent-task", sample_number=10))
+
+            record = backend.solve_records[-1]
+            expected = ["deterministic-matrix-hash"]
+            self.assertEqual(record["checkpoint_matrix_hashes"], expected)
+            self.assertEqual(
+                record["platform_task_ids_from_checkpoint"], expected
+            )
+            self.assertTrue(
+                record["platform_task_ids_from_checkpoint_deprecated"]
+            )
+            self.assertIn("not a platform task ID", record["checkpoint_suffix_semantics"])
 
     def test_65_spin_blocks_pack_eight_per_550_spin_task(self):
         block = np.zeros((65, 65), dtype=np.int16)

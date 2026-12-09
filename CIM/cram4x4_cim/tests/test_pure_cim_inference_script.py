@@ -379,7 +379,16 @@ class PureCIMInferenceScriptTests(unittest.TestCase):
         self.assertEqual(audit["steps"], 2)
         self.assertEqual(audit["real_cim_tasks"], 2)
         self.assertTrue(audit["verified_submission_above_550_spins"])
+        self.assertEqual(audit["unique_checkpoint_matrix_hashes"], 2)
         self.assertEqual(audit["unique_platform_task_ids"], 2)
+
+        repeated_matrix_hash = copy.deepcopy(payload)
+        repeated_matrix_hash["history"][1]["sampler"][
+            "backend_task_records"
+        ][0]["platform_task_ids_from_checkpoint"] = ["platform-0"]
+        repeated_audit = SCRIPT._validate_training_payload(repeated_matrix_hash)
+        self.assertEqual(repeated_audit["unique_task_names"], 2)
+        self.assertEqual(repeated_audit["unique_checkpoint_matrix_hashes"], 1)
 
         mutations = []
         bad = copy.deepcopy(payload)
@@ -400,7 +409,7 @@ class PureCIMInferenceScriptTests(unittest.TestCase):
         bad = copy.deepcopy(payload)
         bad["history"][1]["sampler"]["backend_task_records"][0][
             "platform_task_ids_from_checkpoint"
-        ] = ["platform-0"]
+        ] = []
         mutations.append(bad)
         for mutated in mutations:
             with self.subTest(mutated=mutations.index(mutated)):

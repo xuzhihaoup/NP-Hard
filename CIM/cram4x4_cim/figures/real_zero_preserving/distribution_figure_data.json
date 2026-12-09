@@ -1,0 +1,201 @@
+{
+  "source": {
+    "results": "outputs/real-zero-preserving-quantization-20261202a/results.json",
+    "results_sha256": "518b246d5854e2ebc917b1f41cd13bb6549b9b9bbb4cd9b5c67e976acf543cc2",
+    "analysis_arrays": "outputs/real-zero-preserving-quantization-20261202a/analysis_arrays.npz",
+    "analysis_arrays_sha256": "59a731de0faa5e9356e8ec4016c73b8adb7e112e3bc9b1db664326b9b2d8f61e",
+    "condition": "dense_adaptive_global_zero_preserving",
+    "samples": 144000,
+    "tasks": 6
+  },
+  "metrics": {
+    "tv_float_to_exact_integer": 0.0361771674486222,
+    "js_float_to_exact_integer_nats": 0.0009850136019566782,
+    "tv_float_to_real_cim": 0.35761258885703845,
+    "js_float_to_real_cim_nats": 0.10430865115722526,
+    "tv_exact_integer_to_real_cim": 0.37879856020442537,
+    "float_onehot_mass": 0.9981035463011002,
+    "exact_integer_onehot_mass": 0.9982008169344352,
+    "real_cim_onehot_mass": 0.9234791666666667,
+    "conditional_tv_float_to_exact_integer": 0.03613790478692783,
+    "conditional_tv_float_to_real_cim": 0.3417504797580144,
+    "conditional_tv_exact_integer_to_real_cim": 0.3628648631554191,
+    "real_cim_valid_rows": 132981,
+    "real_cim_invalid_rows": 11019,
+    "top16_float_mass": 0.91996071123434,
+    "top16_exact_integer_mass": 0.9198168405054329,
+    "top16_real_cim_mass": 0.846076388888889
+  },
+  "top_states": [
+    {
+      "label": "M01",
+      "state_id": 386,
+      "bits": "000110000010",
+      "decoded_three_cells": "4-1-3",
+      "exact_float": 0.3559707664620918,
+      "exact_integer": 0.3383726702322917,
+      "real_cim": 0.5733541666666667
+    },
+    {
+      "label": "M02",
+      "state_id": 290,
+      "bits": "000100100010",
+      "decoded_three_cells": "4-3-3",
+      "exact_float": 0.12536674816678722,
+      "exact_integer": 0.12655255159879694,
+      "real_cim": 0.034104166666666665
+    },
+    {
+      "label": "M03",
+      "state_id": 2178,
+      "bits": "100010000010",
+      "decoded_three_cells": "1-1-3",
+      "exact_float": 0.07610223774727845,
+      "exact_integer": 0.07214393653829508,
+      "real_cim": 0.10294444444444445
+    },
+    {
+      "label": "M04",
+      "state_id": 274,
+      "bits": "000100010010",
+      "decoded_three_cells": "4-4-3",
+      "exact_float": 0.058835009163038667,
+      "exact_integer": 0.06268766138411297,
+      "real_cim": 0.008159722222222223
+    },
+    {
+      "label": "M05",
+      "state_id": 1154,
+      "bits": "010010000010",
+      "decoded_three_cells": "2-1-3",
+      "exact_float": 0.0559197245464909,
+      "exact_integer": 0.06268766138411297,
+      "real_cim": 0.0077083333333333335
+    },
+    {
+      "label": "M06",
+      "state_id": 2066,
+      "bits": "100000010010",
+      "decoded_three_cells": "1-4-3",
+      "exact_float": 0.049665599980944206,
+      "exact_integer": 0.054470868632504436,
+      "real_cim": 0.036291666666666667
+    },
+    {
+      "label": "M07",
+      "state_id": 2082,
+      "bits": "100000100010",
+      "decoded_three_cells": "1-3-3",
+      "exact_float": 0.04055529651584181,
+      "exact_integer": 0.03573641627524932,
+      "real_cim": 0.020458333333333332
+    },
+    {
+      "label": "M08",
+      "state_id": 296,
+      "bits": "000100101000",
+      "decoded_three_cells": "4-3-1",
+      "exact_float": 0.026615354486451418,
+      "exact_integer": 0.02698208234440213,
+      "real_cim": 0.0135
+    },
+    {
+      "label": "M09",
+      "state_id": 388,
+      "bits": "000110000100",
+      "decoded_three_cells": "4-1-2",
+      "exact_float": 0.023364169380065247,
+      "exact_integer": 0.020372293685876116,
+      "real_cim": 0.01375
+    },
+    {
+      "label": "M10",
+      "state_id": 642,
+      "bits": "001010000010",
+      "decoded_three_cells": "3-1-3",
+      "exact_float": 0.02119904185724309,
+      "exact_integer": 0.023445402657592575,
+      "real_cim": 0.0096875
+    },
+    {
+      "label": "M11",
+      "state_id": 322,
+      "bits": "000101000010",
+      "decoded_three_cells": "4-2-3",
+      "exact_float": 0.018989378716672084,
+      "exact_integer": 0.023445402657592575,
+      "real_cim": 0.004604166666666667
+    },
+    {
+      "label": "M12",
+      "state_id": 292,
+      "bits": "000100100100",
+      "decoded_three_cells": "4-3-2",
+      "exact_float": 0.016249922416622258,
+      "exact_integer": 0.013365543563328778,
+      "real_cim": 0.0015208333333333332
+    },
+    {
+      "label": "M13",
+      "state_id": 392,
+      "bits": "000110001000",
+      "decoded_three_cells": "4-1-1",
+      "exact_float": 0.01582121853407388,
+      "exact_integer": 0.01770199284204578,
+      "real_cim": 0.009805555555555555
+    },
+    {
+      "label": "M14",
+      "state_id": 1058,
+      "bits": "010000100010",
+      "decoded_three_cells": "2-3-3",
+      "exact_float": 0.014032265814573574,
+      "exact_integer": 0.01770199284204578,
+      "real_cim": 0.0028541666666666663
+    },
+    {
+      "label": "M15",
+      "state_id": 1042,
+      "bits": "010000010010",
+      "decoded_three_cells": "2-4-3",
+      "exact_float": 0.01382695118688416,
+      "exact_integer": 0.015381702002317464,
+      "real_cim": 0.0010833333333333335
+    },
+    {
+      "label": "M16",
+      "state_id": 2114,
+      "bits": "100001000010",
+      "decoded_three_cells": "1-2-3",
+      "exact_float": 0.007447026259281092,
+      "exact_integer": 0.00876866186486837,
+      "real_cim": 0.0062499999999999995
+    }
+  ],
+  "figures": {
+    "conditional_top16": {
+      "svg": "figures/real_zero_preserving/dense_adaptive_conditional_top16_distribution.svg",
+      "svg_sha256": "17c8d3f9f3eb729fa24c8f1c0676d2d6b0d0f35b930ac63333f0863897d4d8dc",
+      "png": "figures/real_zero_preserving/dense_adaptive_conditional_top16_distribution.png",
+      "png_sha256": "35c2951f6a4244044abe9e7d93f628bfb9a73517e4e08094939f2d133f1df641"
+    },
+    "top16": {
+      "svg": "figures/real_zero_preserving/dense_adaptive_top16_distribution.svg",
+      "svg_sha256": "22b87a9674ded613e520de49bc95c1af276414aa923983ab3f37071a2e0b1083",
+      "png": "figures/real_zero_preserving/dense_adaptive_top16_distribution.png",
+      "png_sha256": "57c4074c4f60fc51ab2b3213ad54e1b69385f08a50cce49de6cd43ffb0d6f865"
+    },
+    "all4096": {
+      "svg": "figures/real_zero_preserving/dense_adaptive_all4096_distribution.svg",
+      "svg_sha256": "38c44432c485615538d705b4f85404b1020a5f72fbd708d2dd7a97d774fb48ec",
+      "png": "figures/real_zero_preserving/dense_adaptive_all4096_distribution.png",
+      "png_sha256": "a0b942e57b4f584c2ba461f2d163edccd7e675959372bc7a1b0cfe83e6bd1c41"
+    },
+    "task_variability": {
+      "svg": "figures/real_zero_preserving/dense_adaptive_task_variability.svg",
+      "svg_sha256": "c286e1bb134f95dbfa054960a715ccc89ea32904739675b867c114ae6e689a01",
+      "png": "figures/real_zero_preserving/dense_adaptive_task_variability.png",
+      "png_sha256": "f7d81581881548b6ed90e605363dd6e8aebf9d65d3620276e245eeabe6650db1"
+    }
+  }
+}

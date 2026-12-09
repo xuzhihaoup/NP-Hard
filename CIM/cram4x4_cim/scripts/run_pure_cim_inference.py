@@ -27,7 +27,11 @@ import torch
 
 from cram4x4_cim.energy import CRAM4x4
 from cram4x4_cim.inference import solve_conditionally
-from cram4x4_cim.kaiwu_backend import KaiwuBackend, KaiwuPerturbAndMapSampler
+from cram4x4_cim.kaiwu_backend import (
+    KaiwuBackend,
+    KaiwuPerturbAndMapSampler,
+    checkpoint_matrix_hashes,
+)
 from cram4x4_cim.sudoku import (
     N_CELLS,
     N_VALUES,
@@ -129,7 +133,7 @@ def _new_evidence_registry() -> dict[str, set[str]]:
         "task_names": set(),
         "matrix_hashes": set(),
         "result_hashes": set(),
-        "platform_task_ids": set(),
+        "checkpoint_matrix_hashes": set(),
     }
 
 
@@ -310,13 +314,13 @@ def _validate_task_diagnostics(
                 "task-name Sampling request differs from the reviewed configuration"
             )
         returned_rows.append(int(shape[0]))
-        ids = record.get("platform_task_ids_from_checkpoint")
-        if not isinstance(ids, list) or not ids:
-            raise RuntimeError("Kaiwu task record has no platform task id")
-        for platform_id in ids:
-            if not isinstance(platform_id, str) or not platform_id.strip():
-                raise RuntimeError("platform task id must be a nonempty string")
-            platform_ids.append(platform_id)
+        try:
+            hashes = checkpoint_matrix_hashes(record)
+        except ValueError as error:
+            raise RuntimeError("invalid Kaiwu checkpoint matrix-hash evidence") from error
+        if not hashes:
+            raise RuntimeError("Kaiwu task record has no checkpoint matrix hash")
+        platform_ids.extend(hashes)
         elapsed = float(record.get("elapsed_seconds", float("nan")))
         if not np.isfinite(elapsed) or elapsed < 0:
             raise RuntimeError("Kaiwu task elapsed_seconds must be finite and nonnegative")
@@ -329,8 +333,10 @@ def _validate_task_diagnostics(
         _register_unique(registry, "task_names", task_name)
         _register_unique(registry, "matrix_hashes", matrix_hash)
         _register_unique(registry, "result_hashes", result_hash)
-        for platform_id in ids:
-            _register_unique(registry, "platform_task_ids", platform_id)
+        # This is a deterministic matrix hash, so repeated submissions of the
+        # same matrix may legitimately repeat it.  Task names and result hashes
+        # remain the independent-submission evidence.
+        registry["checkpoint_matrix_hashes"].update(hashes)
 
     reported_rows = diagnostics.get("returned_rows_per_task")
     if reported_rows is not None:
@@ -411,7 +417,8 @@ def _validate_task_diagnostics(
 
     return {
         "tasks": len(task_names),
-        "platform_task_ids": platform_ids,
+        "checkpoint_matrix_hashes": platform_ids,
+        "platform_task_ids": platform_ids,  # deprecated compatibility alias
         "capacity_over_550": capacity_over_550,
         "submitted_perturbations": submitted,
         "returned_rows_per_task": returned_rows,
@@ -559,6 +566,9 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 "step": expected_step,
                 "tasks": task_audit["tasks"],
                 "task_names": sampler["task_names"],
+                "checkpoint_matrix_hashes": task_audit[
+                    "checkpoint_matrix_hashes"
+                ],
                 "platform_task_ids": task_audit["platform_task_ids"],
                 "post_cim_gibbs_sweeps": sampler["post_cim_gibbs_sweeps"],
                 "post_cim_local_moves": sampler["post_cim_local_moves"],
@@ -591,7 +601,11 @@ def _validate_training_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "unique_task_names": len(registry["task_names"]),
         "unique_matrix_hashes": len(registry["matrix_hashes"]),
         "unique_result_hashes": len(registry["result_hashes"]),
-        "unique_platform_task_ids": len(registry["platform_task_ids"]),
+        "unique_checkpoint_matrix_hashes": len(
+            registry["checkpoint_matrix_hashes"]
+        ),
+        # Deprecated compatibility alias.  These values were never platform IDs.
+        "unique_platform_task_ids": len(registry["checkpoint_matrix_hashes"]),
         "evidence_registry": {
             category: sorted(values) for category, values in registry.items()
         },
@@ -942,7 +956,8 @@ def _write_csv(path: Path, results: list[dict[str, Any]]) -> None:
         "remote_task_seconds",
         "tasks",
         "task_names",
-        "platform_task_ids",
+        "checkpoint_matrix_hashes",
+        "platform_task_ids",  # deprecated compatibility column
     ]
     temporary = path.with_suffix(path.suffix + ".tmp")
     with temporary.open("w", encoding="utf-8", newline="") as handle:
@@ -974,12 +989,15 @@ def _write_csv(path: Path, results: list[dict[str, Any]]) -> None:
                     "remote_task_seconds": result["remote_task_seconds"],
                     "tasks": evidence["tasks"],
                     "task_names": ";".join(evidence["task_names"]),
-                    "platform_task_ids": ";".join(
-                        task_id
+                    "checkpoint_matrix_hashes": ";".join(
+                        matrix_hash
                         for record in records
-                        for task_id in record.get(
-                            "platform_task_ids_from_checkpoint", []
-                        )
+                        for matrix_hash in checkpoint_matrix_hashes(record)
+                    ),
+                    "platform_task_ids": ";".join(
+                        matrix_hash
+                        for record in records
+                        for matrix_hash in checkpoint_matrix_hashes(record)
                     ),
                 }
             )

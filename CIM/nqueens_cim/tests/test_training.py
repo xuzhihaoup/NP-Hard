@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+import torch
+
+from nqueens_cim.energy import BinaryBM
+from nqueens_cim.problem import enumerate_solutions
+from nqueens_cim.training import (
+    TrainingConfig,
+    binary_pseudolikelihood_nll,
+    train,
+)
+
+
+@dataclass
+class FixedSampler:
+    states_by_step: dict[int, np.ndarray]
+    remote_tasks_used: int = 0
+    calls: list[int] = field(default_factory=list)
+    task_prefix: str = "fake"
+
+    def sample(self, energy, *, perturbations, temperature, rng, step):
+        del energy, temperature, rng
+        self.calls.append(step)
+        states = np.asarray(self.states_by_step[step], dtype=np.int8)
+        if len(states) != perturbations:
+            raise AssertionError("fixture perturbation count mismatch")
+        self.remote_tasks_used += 1
+        return type(
+            "Batch",
+            (),
+            {
+                "states": states,
+                "diagnostics": {
+                    "evidence": "fake",
+                    "step": step,
+                    "rules_used_for_selection": False,
+                },
+            },
+        )()
+
+
+@dataclass
+class CheckpointAssertingLogger:
+    output: Path
+    calls: list[tuple[int, dict[str, float | int]]] = field(default_factory=list)
+
+    def log(self, metrics, *, step):
+        latest = torch.load(
+            self.output / "checkpoints" / "latest.pt",
+            map_location="cpu",
+            weights_only=True,
+        )
+        if int(latest["step"]) != step:
+            raise AssertionError("logger ran before the checkpoint commit")
+        self.calls.append((step, dict(metrics)))
+
+
+class TrainingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.positives = enumerate_solutions(4)
+
+    def test_overrepresented_negative_features_gain_positive_cost(self) -> None:
+        negatives = np.ones((2, 16), dtype=np.int8)
+        sampler = FixedSampler({0: negatives})
+        model = BinaryBM(4)
+        config = TrainingConfig(
+            steps=1,
+            perturbations_per_step=2,
+            learning_rate=0.03,
+            l2=0.0,
+            seed=4,
+        )
+        with TemporaryDirectory() as directory:
+            result = train(model, self.positives, sampler, directory, config)
+        self.assertTrue(result.complete)
+        self.assertTrue(bool(torch.all(model.B.detach() > 0)))
+        self.assertTrue(bool(torch.all(model.K.detach() > 0)))
+
+    def test_illegal_negative_states_are_not_filtered(self) -> None:
+        negatives = np.zeros((3, 16), dtype=np.int8)
+        sampler = FixedSampler({0: negatives})
+        model = BinaryBM(4)
+        config = TrainingConfig(steps=1, perturbations_per_step=3, seed=5)
+        with TemporaryDirectory() as directory:
+            result = train(model, self.positives, sampler, directory, config)
+        metric = result.history[0]
+        self.assertEqual(metric["negative_samples"], 3)
+        self.assertEqual(metric["negative_valid_count_reporting_only"], 0)
+        self.assertEqual(metric["negative_valid_rate_reporting_only"], 0.0)
+        self.assertEqual(metric["sampler"]["rules_used_for_selection"], False)
+
+    def test_resume_starts_at_next_step_without_repeating_work(self) -> None:
+        zero = np.zeros((2, 16), dtype=np.int8)
+        one = np.ones((2, 16), dtype=np.int8)
+        config = TrainingConfig(
+            steps=2,
+            perturbations_per_step=2,
+            learning_rate=0.03,
+            seed=6,
+        )
+        with TemporaryDirectory() as directory:
+            first_model = BinaryBM(4)
+            first_sampler = FixedSampler({0: zero, 1: one})
+            first_logger = CheckpointAssertingLogger(Path(directory))
+            first = train(
+                first_model,
+                self.positives,
+                first_sampler,
+                directory,
+                config,
+                max_steps_this_invocation=1,
+                metric_logger=first_logger,
+            )
+            self.assertFalse(first.complete)
+            self.assertEqual(first_sampler.calls, [0])
+            self.assertEqual([step for step, _ in first_logger.calls], [0])
+
+            resumed_model = BinaryBM(4)
+            resumed_sampler = FixedSampler({0: zero, 1: one})
+            resumed_logger = CheckpointAssertingLogger(Path(directory))
+            resumed = train(
+                resumed_model,
+                self.positives,
+                resumed_sampler,
+                directory,
+                config,
+                resume=True,
+                metric_logger=resumed_logger,
+            )
+            self.assertTrue(resumed.complete)
+            self.assertEqual(resumed_sampler.calls, [1])
+            self.assertEqual([step for step, _ in resumed_logger.calls], [1])
+            self.assertEqual([row["step"] for row in resumed.history], [0, 1])
+            self.assertEqual(
+                torch.load(
+                    Path(directory) / "checkpoints" / "latest.pt",
+                    map_location="cpu",
+                    weights_only=True,
+                )["step"],
+                1,
+            )
+
+    def test_zero_energy_pseudolikelihood_is_log_two(self) -> None:
+        model = BinaryBM(4)
+        value = binary_pseudolikelihood_nll(
+            model.to_binary_energy(), self.positives
+        )
+        self.assertAlmostEqual(value, float(np.log(2.0)), places=12)
+
+    def test_logger_receives_flat_metrics_once_after_each_checkpoint(self) -> None:
+        zero = np.zeros((2, 16), dtype=np.int8)
+        one = np.ones((2, 16), dtype=np.int8)
+        sampler = FixedSampler({0: zero, 1: one})
+        model = BinaryBM(4)
+        config = TrainingConfig(
+            steps=2,
+            perturbations_per_step=2,
+            learning_rate=0.03,
+            seed=7,
+        )
+        with TemporaryDirectory() as directory:
+            logger = CheckpointAssertingLogger(Path(directory))
+            result = train(
+                model,
+                self.positives,
+                sampler,
+                directory,
+                config,
+                metric_logger=logger,
+            )
+        self.assertTrue(result.complete)
+        self.assertEqual([step for step, _ in logger.calls], [0, 1])
+        for _, metrics in logger.calls:
+            self.assertTrue(
+                all(isinstance(value, (int, float)) for value in metrics.values())
+            )
+            self.assertIn(
+                "positive_pseudolikelihood_nll_after_update", metrics
+            )
+            self.assertIn(
+                "energy_gap_positive_minus_negative_before_update", metrics
+            )
+            self.assertIn("negative_unique_ratio", metrics)
+            self.assertIn("sampler/step", metrics)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,7 +12,7 @@ import importlib
 import os
 from pathlib import Path
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 import numpy as np
 
@@ -43,6 +43,34 @@ class KaiwuCredentialsError(RuntimeError):
 
 class KaiwuTaskError(RuntimeError):
     pass
+
+
+def checkpoint_matrix_hashes(record: Mapping[str, Any]) -> list[str]:
+    """Return SDK checkpoint matrix hashes from new or legacy evidence.
+
+    Kaiwu names result files ``<task_name>_<matrix-md5>_results.pkl``.  Older
+    versions of this adapter incorrectly called the filename suffix a platform
+    task ID.  It is actually the SDK's deterministic MD5 of the submitted
+    matrix CSV, so repeated submissions of the same matrix legitimately share
+    it.  New evidence uses ``checkpoint_matrix_hashes``; the legacy key remains
+    readable so completed experiment artifacts do not need to be rewritten.
+    """
+
+    current = record.get("checkpoint_matrix_hashes")
+    legacy = record.get("platform_task_ids_from_checkpoint")
+    if current is not None and legacy is not None and current != legacy:
+        raise ValueError(
+            "checkpoint_matrix_hashes disagrees with the deprecated "
+            "platform_task_ids_from_checkpoint alias"
+        )
+    values = current if current is not None else legacy
+    if values is None:
+        return []
+    if not isinstance(values, list) or any(
+        not isinstance(value, str) or not value.strip() for value in values
+    ):
+        raise ValueError("checkpoint matrix hashes must be nonempty strings")
+    return list(values)
 
 
 @dataclass(frozen=True)
@@ -304,12 +332,14 @@ class KaiwuBackend:
                                 f"{request.task_name}_*_results.pkl"
                             )
                         )
-                        task_ids: list[str] = []
+                        checkpoint_hashes: list[str] = []
                         prefix = f"{request.task_name}_"
                         suffix = "_results.pkl"
                         for filename in result_files:
                             if filename.startswith(prefix) and filename.endswith(suffix):
-                                task_ids.append(filename[len(prefix) : -len(suffix)])
+                                checkpoint_hashes.append(
+                                    filename[len(prefix) : -len(suffix)]
+                                )
                         self.solve_records.append(
                             {
                                 "source": "kaiwu.cim.CIMOptimizer.solve",
@@ -328,7 +358,16 @@ class KaiwuBackend:
                                 ).hexdigest(),
                                 "checkpoint_preexisting": bool(preexisting_files),
                                 "checkpoint_result_files": result_files,
-                                "platform_task_ids_from_checkpoint": task_ids,
+                                "checkpoint_matrix_hashes": checkpoint_hashes,
+                                # Compatibility alias for artifacts/readers created
+                                # before the suffix semantics were audited.  These
+                                # values are matrix MD5s, never platform task IDs.
+                                "platform_task_ids_from_checkpoint": checkpoint_hashes,
+                                "platform_task_ids_from_checkpoint_deprecated": True,
+                                "checkpoint_suffix_semantics": (
+                                    "SDK MD5 of submitted matrix CSV; not a platform "
+                                    "task ID"
+                                ),
                                 "elapsed_seconds": time.monotonic() - started,
                                 "capacity_over_550_verified_by_result": bool(
                                     matrix.shape[0] > 550

@@ -23,7 +23,11 @@ import numpy as np
 import torch
 
 from cram4x4_cim.energy import CRAM4x4
-from cram4x4_cim.kaiwu_backend import KaiwuBackend, KaiwuPerturbAndMapSampler
+from cram4x4_cim.kaiwu_backend import (
+    KaiwuBackend,
+    KaiwuPerturbAndMapSampler,
+    checkpoint_matrix_hashes,
+)
 from cram4x4_cim.sudoku import enumerate_solutions
 from cram4x4_cim.training import (
     MLTrainingConfig,
@@ -273,17 +277,30 @@ def main() -> int:
             bool(record.get("capacity_over_550_verified_by_result"))
             for record in backend_records
         ),
+        "checkpoint_matrix_hashes": sorted(
+            {
+                matrix_hash
+                for record in backend_records
+                for matrix_hash in checkpoint_matrix_hashes(record)
+            }
+        ),
+        # Compatibility alias for readers of older run summaries.
         "platform_task_ids_from_checkpoints": sorted(
             {
-                task_id
+                matrix_hash
                 for record in backend_records
-                for task_id in record.get("platform_task_ids_from_checkpoint", [])
+                for matrix_hash in checkpoint_matrix_hashes(record)
             }
+        ),
+        "platform_task_ids_from_checkpoints_deprecated": True,
+        "checkpoint_suffix_semantics": (
+            "SDK MD5 of submitted matrix CSV; not a platform task ID"
         ),
         "requested_device_profile": f"spqc-{args.cim_max_spins}",
         "note": (
             "A successful returned matrix wider than 550 verifies >550-spin capacity; "
-            "the exact platform resource label still requires console/task metadata."
+            "checkpoint filename suffixes are matrix MD5s; exact platform task IDs and "
+            "resource labels still require console/task metadata."
         ),
     }
     summary = {

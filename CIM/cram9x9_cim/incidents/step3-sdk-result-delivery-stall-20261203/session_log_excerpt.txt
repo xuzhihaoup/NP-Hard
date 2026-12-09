@@ -1,0 +1,16 @@
+# Human-observed live SDK session excerpt
+# Local timezone: Asia/Shanghai (CST, UTC+08:00)
+# These lines were transcribed from the live PTY before and after exact resume.
+
+2026-12-03 10:20:20 CST  Task submit successfully: cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0002_1cb1fc998f99
+2026-12-03 10:20:22 CST  Task is still processing: cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0002_1cb1fc998f99
+2026-12-03 10:20:25 CST  Task is still processing: cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0002_1cb1fc998f99
+2026-12-03 10:20:30 CST  Task completed: cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0002_1cb1fc998f99
+
+No further SDK output or p2 SDK checkpoint/raw/task record appeared before recovery.
+The last durable training checkpoint remained step 2.
+
+Exact-resume session around 2026-12-03 10:38 CST:
+- p0: Task calculation successful! (local SDK checkpoint; no submission)
+- p1: Task calculation successful! (local SDK checkpoint; no submission)
+- p2: Task completed (same task name and matrix; no second Task submit successfully line)

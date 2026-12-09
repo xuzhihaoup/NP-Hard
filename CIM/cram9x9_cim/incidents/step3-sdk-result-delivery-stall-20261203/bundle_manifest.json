@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "incident_id": "step3-sdk-result-delivery-stall-20261203",
+  "formal_run": "/home/aaa/EBM/NP/CIM/cram9x9_cim/outputs/train-cont-s48-r8-p8-n100-r3-lr001-l1-2-20261203a",
+  "formal_run_modified_by_builder": false,
+  "created_utc": "2026-12-03T02:46:41.173276+00:00",
+  "recovery_attestation_sha256": "070068897ba5dbaece16598318cee1ca40b824bba2539a6b3c28a0d26ba6b1ac",
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 1392,
+      "sha256": "672ff5e7318d34ce128f3d5faeca5945afc5db413cca5281d98307030f4f2de7"
+    },
+    {
+      "path": "build_incident_bundle.py",
+      "bytes": 14676,
+      "sha256": "52cfd32af82780a9cd48d85f0ced7d16d2f53d015b23acd133f1ec18c3008518"
+    },
+    {
+      "path": "post_resume/inputs/step_0003_repeat_000_task_0000.npy",
+      "bytes": 1086466,
+      "sha256": "329b91aa2b5fde8a52f5cce51a7726ff9df9dd84ffe9cb984aed48296b7c3b40"
+    },
+    {
+      "path": "post_resume/inputs/step_0003_repeat_000_task_0001.npy",
+      "bytes": 1086466,
+      "sha256": "cdfd36a046ebb552c6bb3c17fe8f990f5566d11eca799bdff2edd6033d15ba5d"
+    },
+    {
+      "path": "post_resume/inputs/step_0003_repeat_000_task_0002.npy",
+      "bytes": 1086466,
+      "sha256": "8dc3731391d2ca6a13f6fbc77ad44af9f047d4af09b3921d2318ce298d97c82b"
+    },
+    {
+      "path": "post_resume/kaiwu_checkpoints/cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0000_d38243fc1aad_cd1106a3a87529274162c0599f5dbd8f_results.pkl",
+      "bytes": 589763,
+      "sha256": "2729837132df2c7f63a0f6f4cdbf593219d9a2c2a3af459cd0feac2f6a747809"
+    },
+    {
+      "path": "post_resume/kaiwu_checkpoints/cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0001_6cab1aa78d7a_6f1fe26eea2124ddbac5399edb380f35_results.pkl",
+      "bytes": 589763,
+      "sha256": "af7c464e6eec7fa796e7dffac3f5f7ee51417542bb0eb869c3926ae78fc441e3"
+    },
+    {
+      "path": "post_resume/kaiwu_checkpoints/cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0002_1cb1fc998f99_50c33591d8f6733efdd040947214a542_results.pkl",
+      "bytes": 589763,
+      "sha256": "46f0ed4da8e66526c5e15868624a5714aa2562ad17e72985cf72f93388e7940b"
+    },
+    {
+      "path": "post_resume/raw_tasks/step_0003_repeat_000_task_0000.npz",
+      "bytes": 226667,
+      "sha256": "1f288157f94e94b6d9245f1499b7381d9a81a087b863d868474125cfe4e4a03d"
+    },
+    {
+      "path": "post_resume/raw_tasks/step_0003_repeat_000_task_0001.npz",
+      "bytes": 224884,
+      "sha256": "2f7caefb5a34f09c98a5ae59edab4a86c81715a503881e81ae0e8ae37c988b6a"
+    },
+    {
+      "path": "post_resume/raw_tasks/step_0003_repeat_000_task_0002.npz",
+      "bytes": 224209,
+      "sha256": "74587f6cf5e072c2474a1b1a026c43a9b5ab8f04264f913595d4cdf70586defd"
+    },
+    {
+      "path": "post_resume/task_records/step_0003_repeat_000_task_0000.json",
+      "bytes": 6382,
+      "sha256": "09dcb79ea0a1147dff41c8a1e6d5aa2232bbbea98929ab1b3cc3dcf36895b17d"
+    },
+    {
+      "path": "post_resume/task_records/step_0003_repeat_000_task_0001.json",
+      "bytes": 6379,
+      "sha256": "9212ec5467baa8f9fc0d22ec8dcb39fe6945a18579242447c1a5fd1876ddb129"
+    },
+    {
+      "path": "post_resume/task_records/step_0003_repeat_000_task_0002.json",
+      "bytes": 6380,
+      "sha256": "1be51156132be1e5f9d07b7167abafc517980bd02940308a4e32352115454a9b"
+    },
+    {
+      "path": "pre_restart/checkpoints/step_0002.pt",
+      "bytes": 6528403,
+      "sha256": "c8aed5ebf4766144472d96b5555113e7c3a4367edc208708970aa713379b1b3e"
+    },
+    {
+      "path": "pre_restart/inputs/step_0003_repeat_000_task_0000.npy",
+      "bytes": 1086466,
+      "sha256": "329b91aa2b5fde8a52f5cce51a7726ff9df9dd84ffe9cb984aed48296b7c3b40"
+    },
+    {
+      "path": "pre_restart/inputs/step_0003_repeat_000_task_0001.npy",
+      "bytes": 1086466,
+      "sha256": "cdfd36a046ebb552c6bb3c17fe8f990f5566d11eca799bdff2edd6033d15ba5d"
+    },
+    {
+      "path": "pre_restart/inputs/step_0003_repeat_000_task_0002.npy",
+      "bytes": 1086466,
+      "sha256": "8dc3731391d2ca6a13f6fbc77ad44af9f047d4af09b3921d2318ce298d97c82b"
+    },
+    {
+      "path": "pre_restart/kaiwu_checkpoints/cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0000_d38243fc1aad_cd1106a3a87529274162c0599f5dbd8f_results.pkl",
+      "bytes": 589763,
+      "sha256": "2729837132df2c7f63a0f6f4cdbf593219d9a2c2a3af459cd0feac2f6a747809"
+    },
+    {
+      "path": "pre_restart/kaiwu_checkpoints/cram9x9_cont_s48_l1_lr001_20261203a_s0003_r000_p0001_6cab1aa78d7a_6f1fe26eea2124ddbac5399edb380f35_results.pkl",
+      "bytes": 589763,
+      "sha256": "af7c464e6eec7fa796e7dffac3f5f7ee51417542bb0eb869c3926ae78fc441e3"
+    },
+    {
+      "path": "pre_restart/raw_tasks/step_0003_repeat_000_task_0000.npz",
+      "bytes": 226667,
+      "sha256": "1f288157f94e94b6d9245f1499b7381d9a81a087b863d868474125cfe4e4a03d"
+    },
+    {
+      "path": "pre_restart/raw_tasks/step_0003_repeat_000_task_0001.npz",
+      "bytes": 224884,
+      "sha256": "2f7caefb5a34f09c98a5ae59edab4a86c81715a503881e81ae0e8ae37c988b6a"
+    },
+    {
+      "path": "pre_restart/run_manifest.json",
+      "bytes": 10487,
+      "sha256": "ca78a8ef0738e8386d1bdcb70affbac4958d9f2417af6a18615457d88c9aa45b"
+    },
+    {
+      "path": "pre_restart/submission_schedules/step_0003.json",
+      "bytes": 11128,
+      "sha256": "9299da63a6aae878233eccef4af624d28e70440cae6d1acd7226f7f0d3f5f0cc"
+    },
+    {
+      "path": "pre_restart/task_records/step_0003_repeat_000_task_0000.json",
+      "bytes": 6382,
+      "sha256": "e984533b903f9802bbe27b744721366856087c462ccead56ee57129bda9d37aa"
+    },
+    {
+      "path": "pre_restart/task_records/step_0003_repeat_000_task_0001.json",
+      "bytes": 6380,
+      "sha256": "e691f9e20be652da1dbfe7291aa25abf5cf7adb7a28ccf705eebf2efa1a0b8b3"
+    },
+    {
+      "path": "recovery_attestation.json",
+      "bytes": 5781,
+      "sha256": "070068897ba5dbaece16598318cee1ca40b824bba2539a6b3c28a0d26ba6b1ac"
+    },
+    {
+      "path": "session_log_excerpt.txt",
+      "bytes": 1057,
+      "sha256": "8e97954ebdda8168eee4e693988df75fcfcaa328d9541f1e9703b7ea4f56dcf3"
+    }
+  ]
+}

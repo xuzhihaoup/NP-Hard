@@ -31,6 +31,7 @@ from cram4x4_cim.encoding import (
     qubo_to_ising,
 )
 from cram4x4_cim.energy import CRAM4x4
+from cram4x4_cim.kaiwu_backend import checkpoint_matrix_hashes
 from cram4x4_cim.sudoku import N_CELLS, N_VALUES, enumerate_solutions
 
 
@@ -844,7 +845,7 @@ def _validate_lineage_and_training(
         "task_names": set(),
         "matrix_hashes": set(),
         "result_hashes": set(),
-        "platform_task_ids": set(),
+        "checkpoint_matrix_hashes": set(),
     }
     task_elapsed: list[float] = []
     submitted_spin_dimensions: list[int] = []
@@ -995,7 +996,7 @@ def _validate_lineage_and_training(
         _require(all(value == 15 for value in integer_blocks), "a 1000-spin training task was not filled with 15 blocks")
         _require(sum(integer_blocks) == submitted, "block counts do not sum to submitted perturbations")
 
-        step_platform_ids: list[str] = []
+        step_checkpoint_hashes: list[str] = []
         step_returned_rows: list[int] = []
         for shard, (task_name, matrix_hash, result_hash, blocks, record) in enumerate(
             zip(task_names, matrix_hashes, result_hashes, integer_blocks, records)
@@ -1043,13 +1044,15 @@ def _validate_lineage_and_training(
                     requested_rows == cim_sample_number,
                     "task-name request differs from lineage cim_sample_number",
                 )
-            platform_ids = record.get("platform_task_ids_from_checkpoint")
-            _require(isinstance(platform_ids, list) and bool(platform_ids), "task has no platform task ID")
-            for platform_id in platform_ids:
-                _require(isinstance(platform_id, str) and bool(platform_id.strip()), "platform task ID is empty")
-                _require(platform_id not in registries["platform_task_ids"], "duplicate platform task ID")
-                registries["platform_task_ids"].add(platform_id)
-                step_platform_ids.append(platform_id)
+            try:
+                checkpoint_hashes = checkpoint_matrix_hashes(record)
+            except ValueError as error:
+                raise RuntimeError("invalid checkpoint matrix-hash evidence") from error
+            _require(bool(checkpoint_hashes), "task has no checkpoint matrix hash")
+            # The suffix is deterministic in the matrix, so equal matrices may
+            # legitimately repeat it across independent task names.
+            registries["checkpoint_matrix_hashes"].update(checkpoint_hashes)
+            step_checkpoint_hashes.extend(checkpoint_hashes)
             for category, value in (
                 ("task_names", task_name),
                 ("matrix_hashes", matrix_hash),
@@ -1071,7 +1074,7 @@ def _validate_lineage_and_training(
                     "task_name": task_name,
                     "matrix_sha256": matrix_hash,
                     "result_sha256": result_hash,
-                    "platform_task_ids": list(platform_ids),
+                    "checkpoint_matrix_hashes": list(checkpoint_hashes),
                     "submitted_spins": submitted_spins,
                     "returned_shape": [int(returned_shape[0]), int(returned_shape[1])],
                     "elapsed_seconds": elapsed,
@@ -1239,7 +1242,9 @@ def _validate_lineage_and_training(
                 ),
                 "unique_negative_states": unique_states,
                 "negative_sudoku_valid_rate": valid_rate,
-                "platform_task_count": len(step_platform_ids),
+                "checkpoint_matrix_hash_count": len(step_checkpoint_hashes),
+                # Deprecated compatibility count; no platform IDs were captured.
+                "platform_task_count": len(step_checkpoint_hashes),
             }
         )
 
@@ -1347,7 +1352,11 @@ def _validate_lineage_and_training(
         "unique_task_names": len(registries["task_names"]),
         "unique_matrix_hashes": len(registries["matrix_hashes"]),
         "unique_result_hashes": len(registries["result_hashes"]),
-        "unique_platform_task_ids": len(registries["platform_task_ids"]),
+        "unique_checkpoint_matrix_hashes": len(
+            registries["checkpoint_matrix_hashes"]
+        ),
+        # Deprecated compatibility alias; these values are matrix MD5s.
+        "unique_platform_task_ids": len(registries["checkpoint_matrix_hashes"]),
         "task_journal_sha256": _canonical_json_sha256(task_journal_for_hash),
         "first_task_name": task_journal_for_hash[0]["task_name"],
         "last_task_name": task_journal_for_hash[-1]["task_name"],

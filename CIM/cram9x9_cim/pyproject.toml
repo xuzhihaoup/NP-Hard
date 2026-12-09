@@ -1,0 +1,21 @@
+[project]
+name = "cram9x9-cim"
+version = "0.1.0"
+description = "9x9 categorical CRAM trained and inferred with real Kaiwu CIM samples"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10",
+    "torch>=2.1",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "../cram4x4_cim/src"]
