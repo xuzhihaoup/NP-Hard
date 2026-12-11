@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preflight or run N-Queens binary BM training on the real 550-spin CIM."""
+"""Preflight or run N-Queens binary BM training on a real 550/1000-spin CIM."""
 
 from __future__ import annotations
 
@@ -103,7 +103,9 @@ class WandbMetricLogger:
             if step <= self.last_synced_step:
                 continue
             try:
-                self.run.log(self.pending[step], step=step)
+                metrics = dict(self.pending[step])
+                metrics["train/step"] = step
+                self.run.log(metrics, step=step)
             except Exception as error:  # W&B must not invalidate a CIM checkpoint.
                 print(
                     f"warning: W&B logging for step {step} failed: {error}",
@@ -176,17 +178,17 @@ def _sampler(
         pairwise_scale=args.pairwise_scale,
         quantization_scale_ceiling=args.quantization_scale_ceiling,
         sample_number=args.sample_number,
-        max_physical_spins=550,
-        requested_device_profile="spqc-550",
+        max_physical_spins=args.cim_max_spins,
+        requested_device_profile=f"spqc-{args.cim_max_spins}",
         task_mode="sampling",
-        candidate_policy="blockwise_map",
+        candidate_policy=args.candidate_policy,
         maximum_remote_tasks=args.maximum_remote_tasks,
     )
 
 
 def _configuration(args: argparse.Namespace) -> dict:
     physical = args.n * args.n + args.reference_spins
-    blocks_per_task = 550 // physical
+    blocks_per_task = args.cim_max_spins // physical
     return {
         "n": args.n,
         "training": {
@@ -207,9 +209,9 @@ def _configuration(args: argparse.Namespace) -> dict:
             "quantization_scale_ceiling": args.quantization_scale_ceiling,
             "quantization_scale_policy": "adaptive-under-fixed-ceiling",
             "sample_number": args.sample_number,
-            "max_physical_spins": 550,
-            "requested_device_profile": "spqc-550",
-            "candidate_policy": "blockwise_map",
+            "max_physical_spins": args.cim_max_spins,
+            "requested_device_profile": f"spqc-{args.cim_max_spins}",
+            "candidate_policy": args.candidate_policy,
             "maximum_remote_tasks": args.maximum_remote_tasks,
         },
         "budget": {
@@ -229,15 +231,19 @@ def _configuration(args: argparse.Namespace) -> dict:
             "entity": args.wandb_entity,
             "run_id": args.run_id,
         },
+        "execution": {
+            "steps_this_invocation": args.steps_this_invocation,
+            "poll_seconds": args.poll_seconds,
+            "timeout_seconds": args.timeout_seconds,
+            "max_network_attempts": args.max_network_attempts,
+            "kaiwu_project_no": args.kaiwu_project_no,
+        },
     }
 
 
-def _init_wandb(
-    args: argparse.Namespace,
-    configuration: dict,
-) -> tuple[Any | None, WandbMetricLogger | None]:
+def _validate_wandb_setup(args: argparse.Namespace) -> None:
     if args.wandb_mode == "disabled":
-        return None, None
+        return
     if args.wandb_mode == "online" and not os.environ.get("WANDB_API_KEY"):
         raise SystemExit(
             "WANDB_API_KEY is required for --wandb-mode online; inject it via "
@@ -251,8 +257,33 @@ def _init_wandb(
             "project's monitor extra"
         ) from error
 
-    wandb_directory = args.output / "wandb"
-    wandb_directory.mkdir(parents=True, exist_ok=True)
+
+def _clear_proxy_environment_for_kaiwu() -> None:
+    """Keep W&B's spawned service proxied, then run Kaiwu without proxies."""
+
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        os.environ.pop(name, None)
+
+
+def _init_wandb(
+    args: argparse.Namespace,
+    configuration: dict,
+) -> tuple[Any | None, WandbMetricLogger | None]:
+    if args.wandb_mode == "disabled":
+        return None, None
+    _validate_wandb_setup(args)
+    import wandb
+
+    args.output.mkdir(parents=True, exist_ok=True)
+    wandb_dir = args.output.parent / "_wandb" / args.run_id
+    wandb_dir.mkdir(parents=True, exist_ok=True)
     run = wandb.init(
         project=args.wandb_project,
         entity=args.wandb_entity,
@@ -260,12 +291,16 @@ def _init_wandb(
         name=args.run_id,
         resume="allow",
         mode=args.wandb_mode,
-        dir=str(wandb_directory),
+        dir=str(wandb_dir),
         config=configuration,
         tags=["nqueens", f"n{args.n}", "real-cim", "negative-phase"],
+        save_code=False,
+        settings=wandb.Settings(disable_git=True),
     )
     if run is None:
         raise RuntimeError("wandb.init returned no run")
+    run.define_metric("train/step")
+    run.define_metric("*", step_metric="train/step")
     logger = WandbMetricLogger(run, args.output, args.run_id)
     logger.replay_checkpoint_history(args.output / "checkpoints" / "latest.pt")
     _write_json(
@@ -274,9 +309,15 @@ def _init_wandb(
             "mode": args.wandb_mode,
             "project": args.wandb_project,
             "entity": args.wandb_entity,
+            "sdk_version": getattr(wandb, "__version__", None),
             "run_id": args.run_id,
             "name": args.run_id,
-            "url": getattr(run, "url", None),
+            "sdk_dir": str(wandb_dir.resolve()),
+            "url": (
+                getattr(run, "url", None)
+                if args.wandb_mode == "online"
+                else None
+            ),
         },
     )
     return run, logger
@@ -315,7 +356,7 @@ def _preflight(
     integer_path = destination / "integer_blocks.npz"
     np.savez_compressed(integer_path, integer_blocks=stack)
     physical = logical_spins + args.reference_spins
-    blocks_per_task = 550 // physical
+    blocks_per_task = args.cim_max_spins // physical
     payload = {
         "status": "passed-no-remote-submission",
         "remote_tasks_submitted": 0,
@@ -323,6 +364,8 @@ def _preflight(
         "resume": bool(args.resume),
         "next_step": next_step,
         "checkpoint_sha256": checkpoint_sha256,
+        "data_path": str(args.data),
+        "data_sha256": _sha256_file(args.data),
         "positive_solutions": int(len(positives)),
         "positive_solutions_sha256": _sha256_array(positives),
         "logical_spins_per_block": logical_spins,
@@ -348,6 +391,7 @@ def _preflight(
         ),
         "integer_blocks_path": str(integer_path),
         "integer_blocks_sha256": _sha256_array(stack),
+        "integer_blocks_file_sha256": _sha256_file(integer_path),
         "configuration": _configuration(args),
         "source_sha256": {
             str(path.resolve()): _sha256_file(path) for path in SOURCE_FILES
@@ -356,6 +400,251 @@ def _preflight(
     _write_json(destination / "preflight.json", payload)
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
+
+
+def _read_json_object(path: Path, description: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise SystemExit(f"could not read {description}: {path}: {error}") from error
+    if not isinstance(payload, dict):
+        raise SystemExit(f"{description} must contain one JSON object")
+    return payload
+
+
+def _validate_reviewed_preflight(
+    args: argparse.Namespace,
+    positives: np.ndarray,
+    configuration: dict[str, Any],
+    current_sources: dict[str, str],
+) -> dict[str, Any]:
+    """Revalidate every immutable part of the reviewed no-submit plan.
+
+    This gate deliberately recompiles nothing and performs no network action.
+    It verifies the reviewed JSON and its exact NPZ evidence against the current
+    command, dataset, and source tree before W&B or the Kaiwu backend exists.
+    """
+
+    if args.reviewed_preflight is None:
+        raise SystemExit(
+            "a real-CIM run requires --reviewed-preflight pointing to the "
+            "reviewed preflight.json"
+        )
+    plan_path = args.reviewed_preflight.expanduser().resolve()
+    if not plan_path.is_file():
+        raise SystemExit(f"reviewed preflight does not exist: {plan_path}")
+    payload = _read_json_object(plan_path, "reviewed preflight")
+
+    def require_equal(key: str, expected: Any) -> None:
+        if payload.get(key) != expected:
+            raise SystemExit(
+                f"reviewed preflight mismatch for {key}: expected {expected!r}"
+            )
+
+    require_equal("status", "passed-no-remote-submission")
+    require_equal("remote_tasks_submitted", 0)
+    require_equal("run_id_to_reuse", args.run_id)
+    # A reviewed start plan remains the immutable contract for every resume.
+    # It must not itself have depended on a mutable training checkpoint.
+    require_equal("resume", False)
+    require_equal("next_step", 0)
+    require_equal("checkpoint_sha256", None)
+    require_equal("data_path", str(args.data))
+    require_equal("data_sha256", _sha256_file(args.data))
+    require_equal("positive_solutions", int(len(positives)))
+    require_equal("positive_solutions_sha256", _sha256_array(positives))
+    require_equal("configuration", configuration)
+    require_equal("source_sha256", current_sources)
+
+    budget = configuration["budget"]
+    sampler_config = configuration["sampler"]
+    require_equal("logical_spins_per_block", int(budget["logical_spins_per_block"]))
+    require_equal("reference_spins_per_block", int(sampler_config["reference_spins"]))
+    require_equal("physical_spins_per_block", int(budget["physical_spins_per_block"]))
+    require_equal("blocks_per_task", int(budget["blocks_per_task"]))
+    require_equal("planned_tasks_for_next_step", int(budget["tasks_per_step"]))
+    require_equal("perturbations", int(args.perturbations))
+    require_equal(
+        "quantization_scale_ceiling", float(args.quantization_scale_ceiling)
+    )
+    planned_tasks = int(budget["planned_tasks"])
+    if planned_tasks < 1 or planned_tasks > int(args.maximum_remote_tasks):
+        raise SystemExit("reviewed preflight task budget is invalid or exceeds the cap")
+    if planned_tasks != int(budget["tasks_per_step"]) * int(args.steps):
+        raise SystemExit("reviewed preflight task budget is internally inconsistent")
+
+    declared_integer_path = payload.get("integer_blocks_path")
+    if not isinstance(declared_integer_path, str) or not declared_integer_path:
+        raise SystemExit("reviewed preflight omits integer_blocks_path")
+    integer_path = Path(declared_integer_path).expanduser()
+    if not integer_path.is_absolute():
+        integer_path = plan_path.parent / integer_path
+    integer_path = integer_path.resolve()
+    expected_integer_path = (plan_path.parent / "integer_blocks.npz").resolve()
+    if integer_path != expected_integer_path:
+        raise SystemExit(
+            "reviewed preflight integer_blocks_path does not name its sibling "
+            "integer_blocks.npz"
+        )
+    if not integer_path.is_file():
+        raise SystemExit(f"reviewed integer block archive does not exist: {integer_path}")
+    integer_file_hash = _sha256_file(integer_path)
+    require_equal("integer_blocks_file_sha256", integer_file_hash)
+    try:
+        with np.load(integer_path, allow_pickle=False) as archive:
+            if archive.files != ["integer_blocks"]:
+                raise SystemExit(
+                    "reviewed integer block archive must contain only integer_blocks"
+                )
+            integer_blocks = np.asarray(archive["integer_blocks"])
+    except (OSError, ValueError) as error:
+        raise SystemExit(
+            f"could not read reviewed integer block archive: {error}"
+        ) from error
+
+    physical = int(budget["physical_spins_per_block"])
+    expected_shape = (int(args.perturbations), physical, physical)
+    if integer_blocks.shape != expected_shape:
+        raise SystemExit(
+            "reviewed integer blocks have shape "
+            f"{integer_blocks.shape}, expected {expected_shape}"
+        )
+    # The shared quantizer stores the signed-int8 domain in int16 so -128 can
+    # be handled without arithmetic wraparound during packing/diagnostics.
+    if integer_blocks.dtype != np.int16:
+        raise SystemExit("reviewed integer blocks must use the int16 carrier")
+    if integer_blocks.min() < -128 or integer_blocks.max() > 127:
+        raise SystemExit("reviewed integer blocks exceed the signed-int8 domain")
+    if not np.array_equal(integer_blocks, integer_blocks.swapaxes(1, 2)):
+        raise SystemExit("reviewed integer blocks are not symmetric")
+    if np.any(np.diagonal(integer_blocks, axis1=1, axis2=2) != 0):
+        raise SystemExit("reviewed integer blocks have nonzero diagonal entries")
+    integer_array_hash = _sha256_array(integer_blocks)
+    require_equal("integer_blocks_sha256", integer_array_hash)
+    require_equal("integer_minimum", int(integer_blocks.min()))
+    require_equal("integer_maximum", int(integer_blocks.max()))
+    common_scale = payload.get("common_quantization_scale")
+    if (
+        not isinstance(common_scale, (int, float))
+        or isinstance(common_scale, bool)
+        or not math.isfinite(float(common_scale))
+        or not 0.0 < float(common_scale) <= args.quantization_scale_ceiling
+    ):
+        raise SystemExit("reviewed preflight common quantization scale is invalid")
+    if payload.get("exact_zero_to_nonzero") != 0:
+        raise SystemExit("reviewed preflight reports a zero-preservation violation")
+
+    return {
+        "schema": "nqueens-reviewed-preflight-binding-v1",
+        "path": str(plan_path),
+        "preflight_sha256": _sha256_file(plan_path),
+        "integer_blocks_path": str(integer_path),
+        "integer_blocks_file_sha256": integer_file_hash,
+        "integer_blocks_array_sha256": integer_array_hash,
+        "planned_tasks": planned_tasks,
+    }
+
+
+def _build_manifest(
+    args: argparse.Namespace,
+    positives: np.ndarray,
+    configuration: dict[str, Any],
+    current_sources: dict[str, str],
+    reviewed_preflight: dict[str, Any],
+) -> dict[str, Any]:
+    if args.candidate_policy == "all_returned":
+        negative_phase = {
+            "estimator": "factor-perturbed-all-returned-frequency",
+            "one_winner_per_independent_perturbation": False,
+            "all_reference_aligned_rows_retained": True,
+            "duplicates_preserved": True,
+            "reference_misaligned_rows_rejected": True,
+            "nqueens_oracle_filtering": False,
+            "gibbs_correction": False,
+            "local_repair": False,
+            "integer_map_selection": None,
+        }
+    else:
+        negative_phase = {
+            "estimator": "one-winner-perturb-and-map",
+            "one_winner_per_independent_perturbation": True,
+            "nqueens_oracle_filtering": False,
+            "gibbs_correction": False,
+            "local_repair": False,
+            "integer_map_selection": "first-absolute-minimum-returned-row",
+        }
+    return {
+        "schema": "nqueens-real-cim-training-v2",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "run_id": args.run_id,
+        "data": str(args.data),
+        "data_sha256": _sha256_file(args.data),
+        "positive_solutions": int(len(positives)),
+        "positive_solutions_sha256": _sha256_array(positives),
+        "configuration": configuration,
+        "negative_phase": negative_phase,
+        "tracking": configuration["tracking"],
+        "source_sha256": current_sources,
+        "reviewed_preflight": reviewed_preflight,
+    }
+
+
+def _validate_saved_manifest(
+    saved: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """Require an exact immutable manifest match, ignoring only its timestamp."""
+
+    if set(saved) != set(expected):
+        raise SystemExit("saved manifest fields differ from the reviewed run")
+    timestamp = saved.get("created_utc")
+    if not isinstance(timestamp, str):
+        raise SystemExit("saved manifest has no valid creation timestamp")
+    try:
+        parsed = datetime.fromisoformat(timestamp)
+    except ValueError as error:
+        raise SystemExit("saved manifest creation timestamp is invalid") from error
+    if parsed.tzinfo is None:
+        raise SystemExit("saved manifest creation timestamp must be timezone-aware")
+    saved_immutable = {key: value for key, value in saved.items() if key != "created_utc"}
+    expected_immutable = {
+        key: value for key, value in expected.items() if key != "created_utc"
+    }
+    if saved_immutable != expected_immutable:
+        raise SystemExit("saved manifest differs from the reviewed run contract")
+
+
+def _load_manifest_only_retry(
+    output: Path, expected: dict[str, Any]
+) -> dict[str, Any]:
+    """Permit a pre-checkpoint retry after a failed W&B initialization."""
+
+    entries = sorted(path.name for path in output.iterdir())
+    allowed = (
+        ["run_manifest.json"],
+        ["run_manifest.json", "wandb_run.json"],
+    )
+    if entries not in allowed:
+        raise SystemExit("refusing to mix a new run into a nonempty output")
+    manifest = _read_json_object(output / "run_manifest.json", "saved manifest")
+    _validate_saved_manifest(manifest, expected)
+    if "wandb_run.json" in entries:
+        record = _read_json_object(output / "wandb_run.json", "saved W&B run")
+        tracking = expected.get("configuration", {}).get("tracking", {})
+        expected_values = {
+            "mode": tracking.get("mode"),
+            "project": tracking.get("project"),
+            "entity": tracking.get("entity"),
+            "run_id": tracking.get("run_id"),
+            "name": tracking.get("run_id"),
+            "sdk_dir": str(
+                (output.parent / "_wandb" / str(tracking.get("run_id"))).resolve()
+            ),
+        }
+        if any(record.get(key) != value for key, value in expected_values.items()):
+            raise SystemExit("saved W&B run differs from the reviewed run")
+        if not set(record) <= {*expected_values, "sdk_version", "url"}:
+            raise SystemExit("saved W&B run contains unexpected fields")
+    return manifest
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -368,6 +657,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steps-this-invocation", type=int, default=1)
     parser.add_argument("--perturbations", type=int, default=104)
     parser.add_argument("--sample-number", type=int, default=1000)
+    parser.add_argument(
+        "--candidate-policy",
+        choices=("blockwise_map", "all_returned"),
+        default="blockwise_map",
+        help=(
+            "blockwise_map keeps one perturbed integer minimum per block; "
+            "all_returned keeps every reference-aligned row with duplicates"
+        ),
+    )
     parser.add_argument("--reference-spins", type=int, default=4)
     parser.add_argument(
         "--synchronization-penalty", type=float, default=1.984375
@@ -383,9 +681,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gradient-clip", type=float, default=5.0)
     parser.add_argument("--parameter-clip", type=float, default=4.0)
     parser.add_argument("--seed", type=int, default=20261209)
+    parser.add_argument(
+        "--cim-max-spins",
+        type=int,
+        choices=(550, 1000),
+        default=550,
+        help="CIM capacity; determines the spqc-550/spqc-1000 profile",
+    )
     parser.add_argument("--maximum-remote-tasks", type=int, default=260)
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--preflight-output", type=Path)
+    parser.add_argument(
+        "--reviewed-preflight",
+        type=Path,
+        help=(
+            "reviewed preflight.json; mandatory for every real-CIM run and "
+            "strictly revalidated before W&B or backend initialization"
+        ),
+    )
     parser.add_argument("--confirm-remote", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--poll-seconds", type=float, default=3.0)
@@ -397,7 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("disabled", "online", "offline"),
         default="disabled",
     )
-    parser.add_argument("--wandb-project", default="nqueens-cim")
+    parser.add_argument("--wandb-project", default="CIM-NP")
     parser.add_argument("--wandb-entity")
     return parser
 
@@ -408,12 +721,21 @@ def main() -> int:
     args.output = args.output.expanduser().resolve()
     if re.fullmatch(r"[A-Za-z0-9_-]{1,48}", args.run_id) is None:
         raise SystemExit("run-id must contain 1..48 letters, digits, '_' or '-'")
-    if args.n < 4 or args.n * args.n + args.reference_spins > 550:
-        raise SystemExit("board/reference configuration does not fit the 550-spin CIM")
+    if args.n < 4 or args.n * args.n + args.reference_spins > args.cim_max_spins:
+        raise SystemExit(
+            "board/reference configuration does not fit the selected CIM"
+        )
     if args.preflight_only != (args.preflight_output is not None):
         raise SystemExit("--preflight-only and --preflight-output must be used together")
+    if args.preflight_only and args.reviewed_preflight is not None:
+        raise SystemExit("--reviewed-preflight is only valid for a real-CIM run")
     if not args.preflight_only and not args.confirm_remote:
         raise SystemExit("pass --confirm-remote only after reviewing preflight and task budget")
+    if not args.preflight_only and args.reviewed_preflight is None:
+        raise SystemExit(
+            "a real-CIM run requires --reviewed-preflight pointing to the "
+            "reviewed preflight.json"
+        )
     if args.steps < 1 or args.steps_this_invocation < 1 or args.perturbations < 1:
         raise SystemExit("steps and perturbations must be positive")
     if args.maximum_remote_tasks < 1:
@@ -429,53 +751,55 @@ def main() -> int:
             f"planned training needs {required_budget} tasks, above explicit "
             f"maximum-remote-tasks={args.maximum_remote_tasks}"
         )
-
     manifest_path = args.output / "run_manifest.json"
     current_sources = {
         str(path.resolve()): _sha256_file(path) for path in SOURCE_FILES
     }
-    if args.resume:
-        if not manifest_path.is_file():
-            raise SystemExit("--resume requires an existing run_manifest.json")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("run_id") != args.run_id:
-            raise SystemExit("run-id differs from the saved manifest")
-        if manifest.get("configuration") != configuration:
-            raise SystemExit("resume configuration differs from the saved manifest")
-        if manifest.get("data_sha256") != _sha256_file(args.data):
-            raise SystemExit("resume dataset hash mismatch")
-        if manifest.get("source_sha256") != current_sources:
-            raise SystemExit("source files changed since training began")
-    else:
-        if not args.preflight_only and args.output.exists() and any(args.output.iterdir()):
-            raise SystemExit("refusing to mix a new run into a nonempty output")
-        manifest = {
-            "schema": "nqueens-real-cim-training-v1",
-            "created_utc": datetime.now(timezone.utc).isoformat(),
-            "run_id": args.run_id,
-            "data": str(args.data),
-            "data_sha256": _sha256_file(args.data),
-            "positive_solutions": int(len(positives)),
-            "positive_solutions_sha256": _sha256_array(positives),
-            "configuration": configuration,
-            "negative_phase": {
-                "estimator": "one-winner-perturb-and-map",
-                "one_winner_per_independent_perturbation": True,
-                "nqueens_oracle_filtering": False,
-                "gibbs_correction": False,
-                "local_repair": False,
-                "integer_map_selection": "first-absolute-minimum-returned-row",
-            },
-            "tracking": configuration["tracking"],
-            "source_sha256": current_sources,
-        }
     if args.preflight_only:
         return _preflight(args, positives, config)
 
+    # This entire contract is checked before importing/initializing W&B and
+    # before constructing any object capable of submitting a remote task.
+    reviewed_preflight = _validate_reviewed_preflight(
+        args,
+        positives,
+        configuration,
+        current_sources,
+    )
+    _validate_wandb_setup(args)
+    expected_manifest = _build_manifest(
+        args,
+        positives,
+        configuration,
+        current_sources,
+        reviewed_preflight,
+    )
+    write_manifest = False
+    if args.resume:
+        if not manifest_path.is_file():
+            raise SystemExit("--resume requires an existing run_manifest.json")
+        checkpoint = args.output / "checkpoints" / "latest.pt"
+        if not checkpoint.is_file():
+            raise SystemExit("--resume requires an existing latest.pt checkpoint")
+        manifest = _read_json_object(manifest_path, "saved manifest")
+        _validate_saved_manifest(manifest, expected_manifest)
+    elif args.output.exists() and any(args.output.iterdir()):
+        # A failed W&B initialization may happen after the manifest's atomic
+        # write but before any checkpoint.  Permit exactly that state, after a
+        # complete manifest/preflight revalidation, without pretending it is a
+        # training resume.
+        manifest = _load_manifest_only_retry(args.output, expected_manifest)
+    else:
+        manifest = expected_manifest
+        write_manifest = True
+
     args.output.mkdir(parents=True, exist_ok=True)
-    if not args.resume:
+    if write_manifest:
         _write_json(manifest_path, manifest)
     wandb_run, metric_logger = _init_wandb(args, configuration)
+    # W&B core is already running with the proxy environment inherited at
+    # init.  Kaiwu must use the direct network path used by prior real runs.
+    _clear_proxy_environment_for_kaiwu()
     backend = KaiwuBackend(
         checkpoint_dir=args.output / "kaiwu_checkpoints",
         poll_seconds=args.poll_seconds,
@@ -498,6 +822,9 @@ def main() -> int:
                 "run_id": args.run_id,
                 "manifest": str(manifest_path),
                 "data_sha256": manifest["data_sha256"],
+                "reviewed_preflight_sha256": reviewed_preflight[
+                    "preflight_sha256"
+                ],
                 "tracking": configuration["tracking"],
             },
             metric_logger=metric_logger,

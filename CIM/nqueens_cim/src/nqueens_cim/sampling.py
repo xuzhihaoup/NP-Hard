@@ -1,10 +1,11 @@
-"""Real-CIM perturb-and-MAP negative phase for a visible binary energy model.
+"""Real-CIM negative phases for a visible binary energy model.
 
 Every N-Queens square is already a binary variable, so this sampler has no
 categorical one-hot conversion and never filters candidates with an N-Queens
 oracle. Independent perturbed Hamiltonians are packed block-diagonally into
-the device. Each perturbation contributes exactly its first returned
-integer-energy minimum.
+the device. ``blockwise_map`` retains one integer-energy minimum per
+perturbation; ``all_returned`` retains every reference-aligned returned row,
+including duplicates, so hardware frequencies contribute to the moments.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ def _atomic_npz(path: Path, **arrays: np.ndarray) -> None:
 
 @dataclass(frozen=True)
 class BinarySampleBatch:
-    """One retained binary MAP state per independent perturbation."""
+    """Retained binary states and the perturbation that produced each row."""
 
     states: np.ndarray
     source_perturbation_ids: np.ndarray
@@ -128,8 +129,10 @@ class BinaryCIMSampler:
             raise ValueError("sample_number must be in [10,2000]")
         if self.task_mode != "sampling":
             raise ValueError("binary negative-phase sampling requires Sampling mode")
-        if self.candidate_policy != "blockwise_map":
-            raise ValueError("binary training requires one blockwise MAP winner")
+        if self.candidate_policy not in {"blockwise_map", "all_returned"}:
+            raise ValueError(
+                "candidate_policy must be blockwise_map or all_returned"
+            )
         if self.maximum_remote_tasks < 1 or self.remote_tasks_used < 0:
             raise ValueError("remote task budget and usage must be nonnegative")
         if self.remote_tasks_used > self.maximum_remote_tasks:
@@ -189,6 +192,22 @@ class BinaryCIMSampler:
         logical_spins = base.n_spins
         logical_upper = np.triu(
             np.ones((logical_spins, logical_spins), dtype=bool), 1
+        )
+        # ``base.coupling`` contains only the unperturbed pair coefficients
+        # learned by the visible BM.  Measure their survival in the quantized
+        # base matrix, before adding any pair-factor Gumbel noise, so this
+        # diagnostic cannot mistake perturbations for learned structure.
+        learned_K_mask = logical_upper & (base.coupling != 0.0)
+        learned_K_before = int(np.count_nonzero(learned_K_mask))
+        learned_K_after = int(
+            np.count_nonzero(
+                base_integer[:logical_spins, :logical_spins][learned_K_mask]
+            )
+        )
+        learned_K_survival = (
+            learned_K_after / learned_K_before
+            if learned_K_before
+            else 1.0
         )
         blocks: list[np.ndarray] = []
         metadata: list[dict[str, Any]] = []
@@ -258,6 +277,9 @@ class BinaryCIMSampler:
                     "unary_reference_perturbation_survival_rate": (
                         field_after / field_before if field_before else 1.0
                     ),
+                    "learned_K_nonzero_before_quantization": learned_K_before,
+                    "learned_K_nonzero_after_quantization": learned_K_after,
+                    "learned_K_survival_rate": learned_K_survival,
                     "logical_spins": logical_spins,
                     "reference_spins": int(self.reference_spins),
                 }
@@ -274,47 +296,110 @@ class BinaryCIMSampler:
         block_metadata: list[dict[str, Any]],
         task_name: str,
     ) -> tuple[dict[int, np.ndarray], list[dict[str, Any]], list[int]]:
-        """Recompute every retained winner from raw rows and integer matrices."""
+        """Recompute every retained state from raw rows and integer matrices."""
 
-        selected: dict[int, np.ndarray] = {}
+        retained: dict[int, np.ndarray] = {}
         per_block: list[dict[str, Any]] = []
-        misaligned: list[int] = []
+        unusable: list[int] = []
         for perturbation_id, location in zip(ids, slices, strict=True):
             index = int(perturbation_id)
             candidates = raw[:, location]
             energies = np.asarray(
                 matrix_energy(candidates, blocks[index]), dtype=np.float64
             )
-            selected_row = int(np.flatnonzero(energies == energies.min())[0])
-            physical = candidates[selected_row]
-            aligned = bool(
-                multi_reference_alignment_mask(physical, self.reference_spins)
+            if self.candidate_policy == "blockwise_map":
+                selected_row = int(np.flatnonzero(energies == energies.min())[0])
+                physical = candidates[selected_row]
+                aligned = bool(
+                    multi_reference_alignment_mask(
+                        physical, self.reference_spins
+                    )
+                )
+                decoded: list[int] | None = None
+                if aligned:
+                    logical = decode_multi_reference_spins(
+                        physical, self.reference_spins
+                    )
+                    binary = spins_to_binary(logical)
+                    retained[index] = binary[None, :]
+                    decoded = binary.astype(int).tolist()
+                else:
+                    unusable.append(index)
+                per_block.append(
+                    {
+                        **block_metadata[index],
+                        "selected_row_index": selected_row,
+                        "selected_integer_energy": float(
+                            energies[selected_row]
+                        ),
+                        "returned_batch_minimum_frequency": float(
+                            np.mean(energies == energies.min())
+                        ),
+                        "selected_reference_aligned": aligned,
+                        "selected_binary_state": decoded,
+                        "returned_rows": int(len(candidates)),
+                        "task_name": task_name,
+                    }
+                )
+                continue
+
+            aligned_mask = np.asarray(
+                multi_reference_alignment_mask(
+                    candidates, self.reference_spins
+                ),
+                dtype=bool,
             )
-            decoded: list[int] | None = None
-            if aligned:
+            aligned_candidates = candidates[aligned_mask]
+            if not len(aligned_candidates):
+                unusable.append(index)
+                binary = np.empty((0, len(candidates[0]) - self.reference_spins), dtype=np.int8)
+            else:
                 logical = decode_multi_reference_spins(
-                    physical, self.reference_spins
+                    aligned_candidates, self.reference_spins
                 )
                 binary = spins_to_binary(logical)
-                selected[index] = binary
-                decoded = binary.astype(int).tolist()
+                retained[index] = binary
+            if len(binary):
+                _, counts = np.unique(binary, axis=0, return_counts=True)
+                probabilities = counts.astype(np.float64) / len(binary)
+                unique_states = int(len(counts))
+                maximum_frequency = float(probabilities.max())
+                effective_states = float(1.0 / np.square(probabilities).sum())
+                all_zero_rows = int(np.sum(binary.sum(axis=1) == 0))
             else:
-                misaligned.append(index)
+                unique_states = 0
+                maximum_frequency = 0.0
+                effective_states = 0.0
+                all_zero_rows = 0
             per_block.append(
                 {
                     **block_metadata[index],
-                    "selected_row_index": selected_row,
-                    "selected_integer_energy": float(energies[selected_row]),
+                    "returned_rows": int(len(candidates)),
+                    "reference_aligned_rows": int(aligned_mask.sum()),
+                    "reference_misaligned_rows": int((~aligned_mask).sum()),
+                    "reference_alignment_rate": float(aligned_mask.mean()),
+                    "retained_rows": int(len(binary)),
+                    "discarded_aligned_rows": 0,
+                    "unique_retained_states": unique_states,
+                    "duplicate_rate": float(
+                        1.0 - unique_states / len(binary)
+                    ) if len(binary) else 0.0,
+                    "maximum_state_frequency": maximum_frequency,
+                    "frequency_effective_states": effective_states,
+                    "all_zero_rows": all_zero_rows,
+                    "all_zero_rate": float(all_zero_rows / len(binary))
+                    if len(binary)
+                    else 0.0,
+                    "integer_energy_minimum": float(energies.min()),
+                    "integer_energy_mean": float(energies.mean()),
+                    "integer_energy_standard_deviation": float(energies.std()),
                     "returned_batch_minimum_frequency": float(
                         np.mean(energies == energies.min())
                     ),
-                    "selected_reference_aligned": aligned,
-                    "selected_binary_state": decoded,
-                    "returned_rows": int(len(candidates)),
                     "task_name": task_name,
                 }
             )
-        return selected, per_block, misaligned
+        return retained, per_block, unusable
 
     @staticmethod
     def _validate_cached_block_records(
@@ -340,7 +425,7 @@ class BinaryCIMSampler:
         rng: np.random.Generator,
         step: int,
     ) -> BinarySampleBatch:
-        """Submit every perturbation once and retain one integer MAP per block."""
+        """Submit every perturbation once and retain rows by the policy."""
 
         blocks, block_metadata, logical_spins = self._compile_blocks(
             energy,
@@ -456,7 +541,7 @@ class BinaryCIMSampler:
             )
         self.remote_tasks_used = budget_floor
 
-        selected: dict[int, np.ndarray] = {}
+        retained: dict[int, np.ndarray] = {}
         task_records: list[dict[str, Any]] = []
         misaligned: list[int] = []
         fresh_submissions = 0
@@ -567,7 +652,7 @@ class BinaryCIMSampler:
                 if not isinstance(cached_blocks, list):
                     raise RuntimeError("cached task record omits block evidence")
                 self._validate_cached_block_records(cached_blocks, per_block)
-                selected.update(local_selected)
+                retained.update(local_selected)
                 misaligned.extend(local_bad)
                 self.remote_tasks_used = max(self.remote_tasks_used, after)
                 task_record = cached_record
@@ -618,7 +703,7 @@ class BinaryCIMSampler:
                     block_metadata=block_metadata,
                     task_name=request.task_name,
                 )
-                selected.update(local_selected)
+                retained.update(local_selected)
                 misaligned.extend(local_bad)
                 backend_record: dict[str, Any] | None = None
                 if isinstance(self.backend, KaiwuBackend):
@@ -645,22 +730,84 @@ class BinaryCIMSampler:
 
         if misaligned:
             raise RuntimeError(
-                "integer-MAP reference spins were misaligned for perturbations "
+                "no usable reference-aligned state for perturbations "
                 f"{misaligned[:8]}"
             )
-        if sorted(selected) != list(range(perturbations)):
-            raise RuntimeError("negative phase did not retain one state per perturbation")
-        states = np.stack([selected[index] for index in range(perturbations)])
-        source_ids = np.arange(perturbations, dtype=np.int64)
+        if sorted(retained) != list(range(perturbations)):
+            raise RuntimeError(
+                "negative phase did not retain states from every perturbation"
+            )
+        states = np.concatenate(
+            [retained[index] for index in range(perturbations)], axis=0
+        )
+        source_ids = np.concatenate(
+            [
+                np.full(len(retained[index]), index, dtype=np.int64)
+                for index in range(perturbations)
+            ]
+        )
+        if self.candidate_policy == "blockwise_map" and len(states) != perturbations:
+            raise RuntimeError(
+                "blockwise_map must retain exactly one state per perturbation"
+            )
+        nonzero_coefficients = int(
+            sum(int(record["nonzero_coefficients"]) for record in block_metadata)
+        )
+        nonzero_to_zero = int(
+            sum(int(record["nonzero_to_zero"]) for record in block_metadata)
+        )
+        unary_survival = np.asarray(
+            [
+                record["unary_reference_perturbation_survival_rate"]
+                for record in block_metadata
+            ],
+            dtype=np.float64,
+        )
+        pair_survival = np.asarray(
+            [
+                record["pairwise_perturbation_survival_rate"]
+                for record in block_metadata
+            ],
+            dtype=np.float64,
+        )
         diagnostics = {
             "evidence": "real-cim",
             "hardware_generated": isinstance(self.backend, KaiwuBackend),
-            "candidate_policy": "blockwise_map",
+            "candidate_policy": self.candidate_policy,
+            "all_returned_samples_used": self.candidate_policy == "all_returned",
             "nqueens_oracle_filtering": False,
             "post_cim_gibbs_sweeps": 0,
             "post_cim_local_moves": 0,
             "perturbations": int(perturbations),
             "retained_states": int(len(states)),
+            "returned_block_rows": int(
+                sum(
+                    int(block["returned_rows"])
+                    for task in task_records
+                    for block in task["blocks"]
+                )
+            ),
+            "reference_aligned_candidates": int(
+                sum(
+                    int(block.get("reference_aligned_rows", 1))
+                    for task in task_records
+                    for block in task["blocks"]
+                )
+            ),
+            "reference_misaligned_candidates": int(
+                sum(
+                    int(block.get("reference_misaligned_rows", 0))
+                    for task in task_records
+                    for block in task["blocks"]
+                )
+            ),
+            "discarded_aligned_candidates": 0,
+            "all_zero_retained_count": int(
+                np.sum(states.sum(axis=1) == 0)
+            ),
+            "all_zero_retained_rate": float(
+                np.mean(states.sum(axis=1) == 0)
+            ),
             "tasks": len(task_records),
             "fresh_submissions": fresh_submissions,
             "complete_cache_reuses": cache_reuses,
@@ -680,6 +827,48 @@ class BinaryCIMSampler:
             ),
             "common_quantization_scale": float(
                 block_metadata[0]["common_step_scale"]
+            ),
+            "integer_minimum": int(
+                min(int(record["integer_minimum"]) for record in block_metadata)
+            ),
+            "integer_maximum": int(
+                max(int(record["integer_maximum"]) for record in block_metadata)
+            ),
+            # Totals count the complete symmetric matrix for every independent
+            # perturbation, matching ZeroPreservingQuantization's convention.
+            "total_nonzero_coefficients": nonzero_coefficients,
+            "total_nonzero_to_zero": nonzero_to_zero,
+            "total_nonzero_to_zero_rate": (
+                nonzero_to_zero / nonzero_coefficients
+                if nonzero_coefficients
+                else 0.0
+            ),
+            "exact_zero_to_nonzero": int(
+                sum(
+                    int(record["exact_zero_to_nonzero"])
+                    for record in block_metadata
+                )
+            ),
+            "minimum_unary_perturbation_survival_rate": float(
+                unary_survival.min()
+            ),
+            "mean_unary_perturbation_survival_rate": float(
+                unary_survival.mean()
+            ),
+            "minimum_pairwise_perturbation_survival_rate": float(
+                pair_survival.min()
+            ),
+            "mean_pairwise_perturbation_survival_rate": float(
+                pair_survival.mean()
+            ),
+            "learned_K_nonzero_before_quantization": int(
+                block_metadata[0]["learned_K_nonzero_before_quantization"]
+            ),
+            "learned_K_nonzero_after_quantization": int(
+                block_metadata[0]["learned_K_nonzero_after_quantization"]
+            ),
+            "learned_K_survival_rate": float(
+                block_metadata[0]["learned_K_survival_rate"]
             ),
             "unary_scale": float(self.unary_scale),
             "pairwise_scale": float(self.pairwise_scale),

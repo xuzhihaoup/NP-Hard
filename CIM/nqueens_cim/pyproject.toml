@@ -10,7 +10,7 @@ dependencies = [
 
 [project.optional-dependencies]
 monitor = [
-    "wandb>=0.19",
+    "wandb>=0.28,<0.29",
 ]
 
 [build-system]

@@ -8,8 +8,10 @@ DATA_N4=$PROJECT_DIR/data/nqueens_n4_all.npz
 DATA_N8=$PROJECT_DIR/data/nqueens_n8_all.npz
 SMOKE_PLAN=$PROJECT_DIR/outputs/n8-smoke-plan-20261209
 SMOKE_OUT=$PROJECT_DIR/outputs/n8-smoke-real-20261209
-TRAIN_PLAN=$PROJECT_DIR/outputs/n8-map104x20-plan-20261209
-TRAIN_OUT=$PROJECT_DIR/outputs/n8-map104x20-real-20261209
+TRAIN_PLAN=$PROJECT_DIR/outputs/n8-map104x20-1000-plan-20261209
+TRAIN_OUT=$PROJECT_DIR/outputs/n8-map104x20-1000-real-20261209
+INFERENCE_PLAN=$PROJECT_DIR/outputs/n8-zero104-1000-plan-20261209
+INFERENCE_OUT=$PROJECT_DIR/outputs/n8-zero104-1000-real-20261209
 MODE=${1:-help}
 
 cd "$PROJECT_DIR"
@@ -31,8 +33,8 @@ common_n8=(
     --sample-number 1000
     --reference-spins 4
     --synchronization-penalty 1.984375
-    --unary-scale 1
-    --pairwise-scale 0
+    --unary-scale 0.2
+    --pairwise-scale 1.2
     --quantization-scale-ceiling 128
     --temperature 1
     --learning-rate 0.03
@@ -53,7 +55,11 @@ load_credentials() {
     # locals, so explicitly promote the two values to global exported vars.
     declare -gx LICENSE_USER_ID="$LICENSE_USER_ID"
     declare -gx LICENSE_SDK_CODE="$LICENSE_SDK_CODE"
-    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+    if [[ -n "${WANDB_API_KEY:-}" ]]; then
+        # `declare -x` inside the sourced file is local to this function.  Keep
+        # the secret exported for the Python child without ever printing it.
+        declare -gx WANDB_API_KEY="$WANDB_API_KEY"
+    fi
     export KPP_STATS_ENABLED=false
 }
 
@@ -94,6 +100,7 @@ case "$MODE" in
         fi
         "$PYTHON_BIN" scripts/run_real_cim_training.py \
             --confirm-remote \
+            --reviewed-preflight "$SMOKE_PLAN/preflight.json" \
             --output "$SMOKE_OUT" \
             --run-id nq8_smoke550_20261209 \
             --steps 1 \
@@ -109,13 +116,14 @@ case "$MODE" in
             --preflight-only \
             --preflight-output "$TRAIN_PLAN" \
             --output "$TRAIN_OUT" \
-            --run-id nq8_map104x20_20261209 \
+            --run-id nq8_1000_map104x20_20261209 \
             --steps 20 \
             --perturbations 104 \
-            --maximum-remote-tasks 260 \
+            --cim-max-spins 1000 \
+            --maximum-remote-tasks 160 \
             --steps-this-invocation 20 \
             --wandb-mode online \
-            --wandb-project nqueens-cim \
+            --wandb-project CIM-NP \
             "${common_n8[@]}"
         ;;
     train-run)
@@ -132,20 +140,60 @@ case "$MODE" in
             fi
             "$PYTHON_BIN" scripts/run_real_cim_training.py \
                 --confirm-remote \
+                --reviewed-preflight "$TRAIN_PLAN/preflight.json" \
                 --output "$TRAIN_OUT" \
-                --run-id nq8_map104x20_20261209 \
+                --run-id nq8_1000_map104x20_20261209 \
                 --steps 20 \
                 --perturbations 104 \
-                --maximum-remote-tasks 260 \
+                --cim-max-spins 1000 \
+                --maximum-remote-tasks 160 \
                 --steps-this-invocation 20 \
                 --wandb-mode online \
-                --wandb-project nqueens-cim \
+                --wandb-project CIM-NP \
                 "${common_n8[@]}" \
                 "${resume_args[@]}"
         done
         ;;
+    inference-preflight)
+        [[ -f "$TRAIN_OUT/model.pt" ]] || {
+            echo "Missing completed training model: $TRAIN_OUT/model.pt" >&2
+            exit 1
+        }
+        "$PYTHON_BIN" scripts/run_real_cim_inference.py \
+            --checkpoint "$TRAIN_OUT/model.pt" \
+            --training-manifest "$TRAIN_OUT/run_manifest.json" \
+            --output "$INFERENCE_OUT" \
+            --run-id nq8_zero104_20261209 \
+            --replicas 104 \
+            --sample-number 1000 \
+            --maximum-remote-tasks 8 \
+            --preflight-only \
+            --preflight-output "$INFERENCE_PLAN"
+        ;;
+    inference-run)
+        [[ -f "$INFERENCE_PLAN/preflight.json" ]] || {
+            echo "Missing reviewed inference preflight: $INFERENCE_PLAN/preflight.json" >&2
+            exit 1
+        }
+        load_credentials
+        resume_args=()
+        if [[ -d "$INFERENCE_OUT" ]]; then
+            resume_args+=(--resume)
+        fi
+        "$PYTHON_BIN" scripts/run_real_cim_inference.py \
+            --checkpoint "$TRAIN_OUT/model.pt" \
+            --training-manifest "$TRAIN_OUT/run_manifest.json" \
+            --output "$INFERENCE_OUT" \
+            --run-id nq8_zero104_20261209 \
+            --replicas 104 \
+            --sample-number 1000 \
+            --maximum-remote-tasks 8 \
+            --confirm-remote \
+            --preflight-plan "$INFERENCE_PLAN/preflight.json" \
+            "${resume_args[@]}"
+        ;;
     *)
-        echo "Usage: $0 {prepare|exact|smoke-preflight|smoke-run|train-preflight|train-run}" >&2
+        echo "Usage: $0 {prepare|exact|smoke-preflight|smoke-run|train-preflight|train-run|inference-preflight|inference-run}" >&2
         exit 2
         ;;
 esac

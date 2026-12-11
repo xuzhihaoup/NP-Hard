@@ -1,4 +1,4 @@
-# N 皇后 550-bit CIM 能量模型训练方案（评审稿）
+# N 皇后 1000-bit CIM 能量模型训练方案（含 550-bit 校准历史）
 
 ## 0. 本次评审要决定什么
 
@@ -11,7 +11,7 @@
 建议采用两级验证：
 
 1. N=4：完整枚举 65,536 个状态，精确验证概率、梯度、编码和采样偏差；
-2. N=8：使用全部 92 个合法终局训练，在 550-bit CIM 上验证真实负相与生成能力。
+2. N=8：使用全部 92 个合法终局训练，在 1000-bit CIM 上验证真实负相与生成能力。
 
 ### 正式训练轮数与任务总量
 
@@ -24,16 +24,16 @@ N=8 正式训练确定运行 **20 轮**。这里“一轮”表示完成一次�
 | 独立 Gumbel 扰动 | 104 个 |
 | 每个扰动保留的 MAP winner | 1 个 |
 | 负相样本 | 104 个 |
-| 550-bit 真机任务 | 13 个 |
+| 1000-bit 真机任务 | 8 个 |
 | Adam 参数更新 | 1 次 |
 
 因此完整训练为：
 
 $$
-20\times13=260.
+20\times8=160.
 $$
 
-即 20 轮乘以每轮 13 个任务，共 260 个真实 CIM 训练任务，并总共执行
+即 20 轮乘以每轮 8 个任务，共 160 个真实 CIM 训练任务，并总共执行
 20 次参数更新。每轮结束后保存一个完整 checkpoint。
 
 正式训练前需要评审确认第 14 节中的 9 项配置。评审完成前不继续提交真机任务。
@@ -234,14 +234,15 @@ $$
 
 ### 5.2 Pair-factor Gumbel
 
-实现保留可选的 2×2 pair-factor Gumbel。它不直接在 N=8 主配置中启用，而先在
-N=4 精确环境中比较：
+实现包含可选的 2×2 pair-factor Gumbel。先在 N=4 精确环境中比较：
 
 - unary-only；
 - unary + pair-factor；
 - 不同扰动尺度。
 
 选择标准是完整分布的 TV/JS，而不是单纯最低能量。
+N=4 软件与真实 CIM 校准完成后，N=8 正式配置已启用
+`pair-factor scale=1.2`。
 
 ### 5.3 每个 block 的 winner 规则
 
@@ -289,7 +290,7 @@ fail closed，不用更高能量候选替换。
 
 ---
 
-## 7. 550-bit 容量与打包
+## 7. 1000-bit 容量与打包
 
 N=8 主配置包含 64 个逻辑自旋和 4 个参考自旋，因此每个 block 为：
 
@@ -297,36 +298,39 @@ $$
 64+4=68.
 $$
 
-550-bit 真机一次可放：
+1000-bit 真机一次可放：
 
 $$
-\left\lfloor\frac{550}{68}\right\rfloor=8
+\left\lfloor\frac{1000}{68}\right\rfloor=14
 $$
 
 个独立 block：
 
 $$
-8\times68=544.
+14\times68=952.
 $$
 
-采用 104 个扰动而不是 100 个，是因为：
+每轮 104 个扰动需要：
 
 $$
-104=13\times8.
+104=7\times14+6,
+\qquad
+\left\lceil\frac{104}{14}\right\rceil=8.
 $$
 
-这样每轮恰好 13 个满载任务。若使用 100 个扰动，同样需要 13 个任务，但最后
-一个任务只有 4 个 block。
+即前 7 个任务各放 14 个 block，最后一个任务放 6 个 block。104 沿用 N=4
+分布校准与正式负相统计口径；切换到 1000-bit 只改变打包效率，不改变每个 block
+的 Hamiltonian、winner 规则或负样本权重。
 
 在 4-reference 编码下可扩展的最大单块规模：
 
 $$
-23^2+4=533\le550,
+31^2+4=965\le1000,
 \qquad
-24^2+4=580>550.
+32^2+4=1028>1000.
 $$
 
-因此此硬件配置的上限为 N=23。
+因此此硬件配置的单 block 上限为 N=31。
 
 ---
 
@@ -365,7 +369,12 @@ $$
 | synchronization penalty | 1.984375 |
 | ceiling 下参考同步整数边 | 127 |
 
-最终 scale ceiling 与扰动尺度由 N=4 精确校准决定。
+N=4 软件精确枚举和 4-task 真实 CIM 校准后，正式配置冻结为：
+
+- scale ceiling：128；
+- unary Gumbel scale：0.2；
+- pair-factor Gumbel scale：1.2；
+- reference spins：4。
 
 ---
 
@@ -414,7 +423,7 @@ $$
 
 该阶段输出 N=8 正式配置，不用经验拍定扰动参数。
 
-### 阶段 C：N=8 550-bit smoke
+### 阶段 C：已有 N=8 550-bit smoke（历史链路验证）
 
 配置：
 
@@ -434,6 +443,8 @@ $$
 - 负样本不经过合法性筛选。
 
 smoke 的目标是验证端到端证据链，不要求零初始化模型直接产生合法 N=8 终局。
+该历史 smoke 不作为 1000-bit 正式训练的性能结果；1000-bit 正式运行使用相同的
+单 block 编码，仅将每任务打包数从 8 提升到 14。
 
 ### 阶段 D：N=8 正式训练
 
@@ -443,14 +454,17 @@ smoke 的目标是验证端到端证据链，不要求零初始化模型直接�
 |---|---:|
 | 训练轮数 | 20 |
 | 独立扰动/轮 | 104 |
-| blocks/task | 8 |
-| 真机任务/轮 | 13 |
-| 总训练任务 | 260 |
+| CIM 容量 | 1000 spins |
+| blocks/task | 最多 14 |
+| 真机任务/轮 | 8 |
+| 总训练任务 | 160 |
 | 返回行/task | 1000 |
 | 负样本/轮 | 104 |
 | optimizer | Adam |
 | learning rate | 0.03 |
 | temperature | 1.0 |
+| unary Gumbel scale | 0.2 |
+| pair-factor Gumbel scale | 1.2 |
 
 每轮结束后原子保存：
 
@@ -467,7 +481,7 @@ smoke 的目标是验证端到端证据链，不要求零初始化模型直接�
 
 ### 阶段 E：零扰动推理
 
-建议先使用 104 个零扰动 replicas，对应 13 个 550-bit 任务。候选处理：
+建议先使用 104 个零扰动 replicas，对应 8 个 1000-bit 任务。候选处理：
 
 1. 每个 block 保留整数 MAP；
 2. 解码所有候选；
@@ -550,7 +564,7 @@ W&B run；稳定 W&B id 使用已有 run-id，轮次使用显式的 train/step=0
 训练入口配置为：
 
 - --wandb-mode {disabled,online,offline}，默认 disabled；
-- --wandb-project，默认 nqueens-cim；
+- --wandb-project，默认 CIM-NP；
 - --wandb-entity，可选；
 - 正式 shell 显式传入 online。
 
@@ -568,9 +582,9 @@ W&B run；稳定 W&B id 使用已有 run-id，轮次使用显式的 train/step=0
 需要严格区分：
 
 $$
-\text{binary pseudolikelihood}
+\operatorname{PL}_{\mathrm{binary}}
 \ne
-\text{exact NLL}.
+\operatorname{NLL}_{\mathrm{exact}}.
 $$
 
 伪似然逐 bit 计算条件概率 $p_\theta(x_i\mid x_{-i})$，可在 N=8 每轮作为稳定
@@ -598,7 +612,7 @@ W&B API key 必须通过运行时环境变量 WANDB_API_KEY 或 secret manager �
 
 1. 精确 N=4 Boltzmann：概率与梯度金标准；
 2. 软件 Perturb-and-MAP：隔离真机效应；
-3. 真实 550-bit CIM：目标负相；
+3. 真实 CIM：N=4/早期 smoke 使用 550-bit，N=8 正式负相使用 1000-bit；
 4. unary-only vs unary+pair-factor：确认分布精度来自哪类扰动；
 5. 单 reference vs 4 references：确认同步参考设计的作用；
 6. zero initialization vs trained model：证明结构来自学习；
@@ -618,14 +632,14 @@ W&B API key 必须通过运行时环境变量 WANDB_API_KEY 或 secret manager �
 
 | 阶段 | 计算 |
 |---|---:|
-| 训练 | 20×13 = 260 |
-| 零扰动推理 | 13 |
-| 合计 | 273 |
+| 训练 | 20×8 = 160 |
+| 零扰动推理 | 8 |
+| 合计 | 168 |
 
-N=4 真机扰动校准预算单独评审，不自动包含在 273 个主实验任务中。
+N=4 真机扰动校准预算单独评审，不自动包含在 168 个主实验任务中。
 
-根据 550-bit smoke 的实测墙钟时间，260 个串行训练任务预计需要数小时。训练脚本
-按轮 checkpoint，可在轮边界安全暂停。
+1000-bit 将正式训练调用数由 260 降为 160；实际墙钟时间仍取决于平台排队和单次
+Sampling 时长。训练脚本按轮 checkpoint，可在轮边界安全暂停。
 
 ---
 
@@ -644,12 +658,20 @@ N=4 真机扰动校准预算单独评审，不自动包含在 273 个主实验�
     │   ├── energy.py
     │   ├── exact.py
     │   ├── encoding.py
+    │   ├── calibration.py
+    │   ├── evaluation.py
+    │   ├── inference.py
     │   ├── sampling.py
     │   └── training.py
     ├── scripts/
     │   ├── prepare_dataset.py
     │   ├── run_exact_n4_calibration.py
+    │   ├── run_n4_perturbation_calibration.py
+    │   ├── run_n4_real_cim_calibration.py
     │   ├── run_real_cim_training.py
+    │   ├── run_real_cim_inference.py
+    │   ├── build_nqueens_experiment_report.py
+    │   ├── run_n8_1000_experiment.sh
     │   └── run_n8_550_experiment.sh
     ├── tests/
     └── outputs/
@@ -666,35 +688,42 @@ N=4 真机扰动校准预算单独评审，不自动包含在 273 个主实验�
 
 ---
 
-## 14. 需要评审确认的配置
+## 14. 已评审冻结的配置
 
-| 编号 | 决策项 | 当前建议 |
+| 编号 | 决策项 | 冻结值 |
 |---:|---|---|
 | 1 | 主任务规模 | N=8 |
 | 2 | 正相数据 | 全部 92 个终局，均匀权重 |
 | 3 | reference 数 | 4 |
 | 4 | 每轮独立扰动 | 104 |
 | 5 | 每任务返回行数 | 1000 |
-| 6 | scale ceiling | 128，最终由 N=4 校准确认 |
-| 7 | Gumbel | 先校准 unary-only 与 pair-factor，再冻结 |
-| 8 | 正式训练预算 | 20 轮、260 个训练任务 |
+| 6 | scale ceiling | 128，已由 N=4 软件与真机校准确认 |
+| 7 | Gumbel | unary=0.2、pair-factor=1.2，已冻结 |
+| 8 | 正式训练硬件与预算 | 1000 spins；20 轮、160 个训练任务 |
 | 9 | 在线监控 | 可选 W&B；20 轮同一 run；仅标量；本地证据权威 |
 
-建议评审顺序：
+评审采用的顺序：
 
 1. 先确认“纯学习、不加显式 N 皇后 penalty”的研究目标；
 2. 确认 N=4 精确校准是正式配置的前置门槛；
 3. 确认 4-reference、104 perturbations 与 1000 rows/task；
-4. 最后确认 260-task 正式训练预算。
+4. 最后确认 160-task 正式训练预算。
 
-只有上述配置冻结并形成带哈希的 preflight 后，才启动正式训练。
+1000-bit 正式配置已经形成新的带哈希 preflight：
+outputs/n8-map104x20-1000-plan-20261209/preflight.json。其状态为
+`passed-no-remote-submission`，远程提交数为 0。旧的 550-bit/x15/x20 preflight
+均不得用于新的正式训练。preflight 只在本地编译矩阵，不提交真机任务。
 
 ---
 
 ## 15. 当前状态说明
 
-在收到“暂停实验、先评审方案”指令后，不再提交任何真机任务，正式 20×104 训练
-尚未启动。
+N=4 精确基线、软件扰动网格和 4-task 真实 CIM 校准已经完成。真机校准使用
+104 个独立扰动，104/104 reference 对齐、零泄漏为 0，101/104 winner 合法；
+相对精确 Boltzmann 分布的 TV 为 0.0339、JS 为 0.0173，处于 104 样本的有限
+采样波动区间内。N=8 正式设备已从 550-bit 切换为 1000-bit；正式训练尚未完成。
+新的 1000-bit、20×104 preflight 已生成并审核通过；下一步执行 train-run，并在
+20 轮训练完成后运行 8-task 零扰动推理和最终报告审计。
 
 在该指令到达前，最小 2-task N=8 smoke 已完成。它只用于验证 550-bit 编码与
 证据链，不作为正式训练结果，也不会自动触发后续任务。其产物单独保存在

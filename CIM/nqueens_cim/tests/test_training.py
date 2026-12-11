@@ -46,6 +46,32 @@ class FixedSampler:
 
 
 @dataclass
+class AllReturnedFixedSampler:
+    states: np.ndarray
+    remote_tasks_used: int = 0
+    task_prefix: str = "all_returned_fake"
+    candidate_policy: str = "all_returned"
+
+    def sample(self, energy, *, perturbations, temperature, rng, step):
+        del energy, temperature, rng, step
+        self.remote_tasks_used += 1
+        values = np.asarray(self.states, dtype=np.int8)
+        return type(
+            "Batch",
+            (),
+            {
+                "states": values,
+                "diagnostics": {
+                    "evidence": "fake",
+                    "candidate_policy": "all_returned",
+                    "perturbations": perturbations,
+                    "retained_states": len(values),
+                },
+            },
+        )()
+
+
+@dataclass
 class CheckpointAssertingLogger:
     output: Path
     calls: list[tuple[int, dict[str, float | int]]] = field(default_factory=list)
@@ -94,6 +120,76 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(metric["negative_valid_count_reporting_only"], 0)
         self.assertEqual(metric["negative_valid_rate_reporting_only"], 0.0)
         self.assertEqual(metric["sampler"]["rules_used_for_selection"], False)
+
+    def test_all_returned_negative_count_may_exceed_perturbations(self) -> None:
+        negatives = np.stack(
+            [
+                np.zeros(16, dtype=np.int8),
+                np.zeros(16, dtype=np.int8),
+                np.ones(16, dtype=np.int8),
+                self.positives[0],
+                self.positives[0],
+            ]
+        )
+        sampler = AllReturnedFixedSampler(negatives)
+        model = BinaryBM(4)
+        config = TrainingConfig(
+            steps=1,
+            perturbations_per_step=2,
+            learning_rate=0.03,
+            seed=52,
+        )
+        with TemporaryDirectory() as directory:
+            result = train(model, self.positives, sampler, directory, config)
+        metric = result.history[0]
+        self.assertEqual(metric["negative_samples"], 5)
+        self.assertEqual(metric["sampler"]["candidate_policy"], "all_returned")
+        self.assertEqual(metric["sampler"]["perturbations"], 2)
+        self.assertEqual(metric["sampler"]["retained_states"], 5)
+
+    def test_round_metrics_cover_conflicts_diversity_and_modes(self) -> None:
+        negatives = np.stack(
+            [
+                self.positives[0],
+                self.positives[0],
+                self.positives[1],
+                np.ones(16, dtype=np.int8),
+            ]
+        )
+        sampler = FixedSampler({0: negatives})
+        model = BinaryBM(4)
+        config = TrainingConfig(steps=1, perturbations_per_step=4, seed=51)
+        with TemporaryDirectory() as directory:
+            result = train(model, self.positives, sampler, directory, config)
+        metric = result.history[0]
+
+        self.assertEqual(metric["negative_unique_states"], 3)
+        self.assertAlmostEqual(metric["negative_duplicate_rate"], 0.25)
+        self.assertAlmostEqual(
+            metric["negative_entropy_nats"],
+            float(-(0.5 * np.log(0.5) + 2 * 0.25 * np.log(0.25))),
+        )
+        self.assertAlmostEqual(metric["negative_inverse_simpson"], 8.0 / 3.0)
+        self.assertAlmostEqual(metric["negative_maximum_state_frequency"], 0.5)
+        self.assertAlmostEqual(metric["negative_mean_row_attack_pairs"], 6.0)
+        self.assertAlmostEqual(metric["negative_mean_column_attack_pairs"], 6.0)
+        self.assertAlmostEqual(
+            metric["negative_mean_descending_diagonal_attack_pairs"], 3.5
+        )
+        self.assertAlmostEqual(
+            metric["negative_mean_ascending_diagonal_attack_pairs"], 3.5
+        )
+        self.assertAlmostEqual(metric["negative_mean_attack_pairs"], 19.0)
+        self.assertEqual(metric["negative_maximum_attack_pairs"], 76)
+        self.assertEqual(metric["negative_covered_labelled_modes"], 2)
+        self.assertAlmostEqual(metric["negative_labelled_mode_coverage_rate"], 1.0)
+        self.assertEqual(metric["negative_covered_fundamental_classes"], 1)
+        self.assertAlmostEqual(
+            metric["negative_fundamental_class_coverage_rate"], 1.0
+        )
+        self.assertEqual(metric["negative_other_count_reporting_only"], 1)
+        self.assertGreater(metric["K_norm_after_update"], 0.0)
+        self.assertGreater(metric["B_norm_after_update"], 0.0)
 
     def test_resume_starts_at_next_step_without_repeating_work(self) -> None:
         zero = np.zeros((2, 16), dtype=np.int8)
@@ -187,6 +283,21 @@ class TrainingTests(unittest.TestCase):
                 "energy_gap_positive_minus_negative_before_update", metrics
             )
             self.assertIn("negative_unique_ratio", metrics)
+            self.assertIn("negative_duplicate_rate", metrics)
+            self.assertIn("negative_entropy_nats", metrics)
+            self.assertIn("negative_inverse_simpson", metrics)
+            self.assertIn("negative_mean_row_attack_pairs", metrics)
+            self.assertIn("negative_mean_column_attack_pairs", metrics)
+            self.assertIn(
+                "negative_mean_descending_diagonal_attack_pairs", metrics
+            )
+            self.assertIn(
+                "negative_mean_ascending_diagonal_attack_pairs", metrics
+            )
+            self.assertIn("negative_covered_labelled_modes", metrics)
+            self.assertIn("negative_covered_fundamental_classes", metrics)
+            self.assertIn("K_norm_after_update", metrics)
+            self.assertIn("B_norm_after_update", metrics)
             self.assertIn("sampler/step", metrics)
 
 

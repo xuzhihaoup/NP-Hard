@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from .energy import BinaryBM, BinaryEnergy
+from .evaluation import conflict_components, empirical_diversity, mode_coverage
 from .problem import is_valid_board
 
 
@@ -218,20 +219,6 @@ def flatten_numeric_metrics(
     return flattened
 
 
-def _conflict_count(board: np.ndarray, n: int) -> int:
-    grid = np.asarray(board, dtype=np.int64).reshape(n, n)
-
-    def pair_count(count: int) -> int:
-        return count * (count - 1) // 2
-
-    total = sum(pair_count(int(value)) for value in grid.sum(axis=1))
-    total += sum(pair_count(int(value)) for value in grid.sum(axis=0))
-    for offset in range(-(n - 1), n):
-        total += pair_count(int(np.diagonal(grid, offset=offset).sum()))
-        total += pair_count(int(np.diagonal(np.fliplr(grid), offset=offset).sum()))
-    return total
-
-
 def _checkpoint_payload(
     *,
     model: BinaryBM,
@@ -397,11 +384,13 @@ def train(
         )
         negatives = np.asarray(sampled.states, dtype=np.int8)
         if (
-            negatives.shape != (config.perturbations_per_step, width)
+            negatives.ndim != 2
+            or negatives.shape[1] != width
+            or len(negatives) < 1
             or np.any((negatives != 0) & (negatives != 1))
         ):
             raise RuntimeError(
-                "negative sampler must return one binary state per perturbation"
+                "negative sampler must return a nonempty binary state matrix"
             )
         # Deliberately no N-Queens legality filter here.
         negative_pair, negative_unary = _moments(negatives, pairs)
@@ -431,9 +420,15 @@ def train(
             [is_valid_board(board, int(model.n)) for board in negatives],
             dtype=bool,
         )
+        conflicts = conflict_components(negatives, int(model.n))
         conflict_counts = np.asarray(
-            [_conflict_count(board, int(model.n)) for board in negatives],
-            dtype=np.int64,
+            conflicts["total_attack_pairs"], dtype=np.int64
+        )
+        diversity = empirical_diversity(negatives)
+        coverage = mode_coverage(
+            positives,
+            negatives,
+            n=int(model.n),
         )
         elapsed = previous_seconds + time.perf_counter() - started
         diagnostics = dict(getattr(sampled, "diagnostics", {}))
@@ -472,6 +467,12 @@ def train(
             ),
             "gradient_norm_before_clip": gradient_norm,
             "parameter_norm_after_update": _parameter_norm(model),
+            "K_norm_after_update": float(
+                torch.linalg.vector_norm(model.K.detach()).cpu()
+            ),
+            "B_norm_after_update": float(
+                torch.linalg.vector_norm(model.B.detach()).cpu()
+            ),
             "maximum_absolute_K_after_update": float(
                 model.K.detach().abs().max().cpu()
             ),
@@ -485,6 +486,76 @@ def train(
             "negative_maximum_queen_count": int(negatives.sum(axis=1).max()),
             "negative_mean_attack_pairs": float(conflict_counts.mean()),
             "negative_minimum_attack_pairs": int(conflict_counts.min()),
+            "negative_maximum_attack_pairs": int(conflict_counts.max()),
+            "negative_mean_row_attack_pairs": float(
+                np.asarray(conflicts["row_attack_pairs"]).mean()
+            ),
+            "negative_minimum_row_attack_pairs": int(
+                np.asarray(conflicts["row_attack_pairs"]).min()
+            ),
+            "negative_maximum_row_attack_pairs": int(
+                np.asarray(conflicts["row_attack_pairs"]).max()
+            ),
+            "negative_mean_column_attack_pairs": float(
+                np.asarray(conflicts["column_attack_pairs"]).mean()
+            ),
+            "negative_minimum_column_attack_pairs": int(
+                np.asarray(conflicts["column_attack_pairs"]).min()
+            ),
+            "negative_maximum_column_attack_pairs": int(
+                np.asarray(conflicts["column_attack_pairs"]).max()
+            ),
+            "negative_mean_descending_diagonal_attack_pairs": float(
+                np.asarray(
+                    conflicts["descending_diagonal_attack_pairs"]
+                ).mean()
+            ),
+            "negative_minimum_descending_diagonal_attack_pairs": int(
+                np.asarray(
+                    conflicts["descending_diagonal_attack_pairs"]
+                ).min()
+            ),
+            "negative_maximum_descending_diagonal_attack_pairs": int(
+                np.asarray(
+                    conflicts["descending_diagonal_attack_pairs"]
+                ).max()
+            ),
+            "negative_mean_ascending_diagonal_attack_pairs": float(
+                np.asarray(
+                    conflicts["ascending_diagonal_attack_pairs"]
+                ).mean()
+            ),
+            "negative_minimum_ascending_diagonal_attack_pairs": int(
+                np.asarray(
+                    conflicts["ascending_diagonal_attack_pairs"]
+                ).min()
+            ),
+            "negative_maximum_ascending_diagonal_attack_pairs": int(
+                np.asarray(
+                    conflicts["ascending_diagonal_attack_pairs"]
+                ).max()
+            ),
+            "negative_duplicate_rate": float(diversity["duplicate_rate"]),
+            "negative_entropy_nats": float(diversity["entropy_nats"]),
+            "negative_inverse_simpson": float(diversity["inverse_simpson"]),
+            "negative_maximum_state_frequency": float(
+                diversity["maximum_state_frequency"]
+            ),
+            "negative_covered_labelled_modes": int(
+                coverage["covered_labelled_modes"]
+            ),
+            "negative_labelled_mode_coverage_rate": float(
+                coverage["labelled_mode_coverage_rate"]
+            ),
+            "negative_covered_fundamental_classes": int(
+                coverage["covered_fundamental_classes"]
+            ),
+            "negative_fundamental_class_coverage_rate": float(
+                coverage["fundamental_class_coverage_rate"]
+            ),
+            "negative_other_count_reporting_only": int(
+                coverage["other_count"]
+            ),
             "sampler": diagnostics,
             "remote_tasks_used": int(getattr(sampler, "remote_tasks_used", 0)),
             "elapsed_seconds": elapsed,

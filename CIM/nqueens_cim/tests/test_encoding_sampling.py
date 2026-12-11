@@ -116,6 +116,151 @@ def test_pairwise_factor_gumbel_is_recorded_and_survives() -> None:
     assert all(record["pairwise_scale"] == 0.5 for record in metadata)
 
 
+def test_learned_K_survival_excludes_pairwise_gumbel_noise() -> None:
+    quadratic = np.zeros((6, 6), dtype=np.float64)
+    quadratic[0, 1] = quadratic[1, 0] = 1.0
+    # This is a genuinely learned, nonzero K coefficient, but at scale 128
+    # its encoded logical-logical matrix entry rounds to zero.
+    quadratic[2, 3] = quadratic[3, 2] = 0.004
+    energy = StubBinaryEnergy(
+        QUBO(linear=np.zeros(6), quadratic=quadratic)
+    )
+    sampler = BinaryCIMSampler(
+        backend=FakeCIMBackend(
+            lambda request: np.ones((10, request.matrix.shape[0]))
+        ),
+        evidence_dir="unused",
+        task_prefix="learned_k",
+        unary_scale=0.0,
+        # Nonzero factor noise must not inflate the learned-K denominator.
+        pairwise_scale=0.5,
+        sample_number=10,
+    )
+    _, metadata, _ = sampler._compile_blocks(
+        energy,
+        perturbations=3,
+        temperature=1.0,
+        rng=np.random.default_rng(91),
+    )
+
+    assert all(
+        record["learned_K_nonzero_before_quantization"] == 2
+        for record in metadata
+    )
+    assert all(
+        record["learned_K_nonzero_after_quantization"] == 1
+        for record in metadata
+    )
+    assert all(record["learned_K_survival_rate"] == 0.5 for record in metadata)
+    assert all(
+        record["pairwise_perturbations_nonzero_before_quantization"] == 15
+        for record in metadata
+    )
+
+
+def test_zero_learned_K_has_vacuous_full_survival() -> None:
+    sampler = BinaryCIMSampler(
+        backend=FakeCIMBackend(
+            lambda request: np.ones((10, request.matrix.shape[0]))
+        ),
+        evidence_dir="unused",
+        task_prefix="zero_learned_k",
+        unary_scale=0.0,
+        pairwise_scale=0.5,
+        sample_number=10,
+    )
+    _, metadata, _ = sampler._compile_blocks(
+        _zero_energy(6),
+        perturbations=2,
+        temperature=1.0,
+        rng=np.random.default_rng(92),
+    )
+
+    assert all(
+        record["learned_K_nonzero_before_quantization"] == 0
+        for record in metadata
+    )
+    assert all(
+        record["learned_K_nonzero_after_quantization"] == 0
+        for record in metadata
+    )
+    assert all(record["learned_K_survival_rate"] == 1.0 for record in metadata)
+
+
+def test_step_diagnostics_aggregate_quantization_metrics() -> None:
+    quadratic = np.zeros((6, 6), dtype=np.float64)
+    quadratic[0, 1] = quadratic[1, 0] = 1.0
+    energy = StubBinaryEnergy(
+        QUBO(linear=np.linspace(-0.2, 0.2, 6), quadratic=quadratic)
+    )
+
+    def callback(request):
+        return np.ones((10, request.matrix.shape[0]), dtype=np.int8)
+
+    with TemporaryDirectory() as directory:
+        sampler = BinaryCIMSampler(
+            backend=FakeCIMBackend(callback),
+            evidence_dir=directory,
+            task_prefix="aggregate_quantization",
+            unary_scale=0.2,
+            pairwise_scale=0.5,
+            sample_number=10,
+        )
+        batch = sampler.sample(
+            energy,
+            perturbations=3,
+            temperature=1.0,
+            rng=np.random.default_rng(93),
+            step=0,
+        )
+
+    blocks = [
+        block
+        for task in batch.diagnostics["task_records"]
+        for block in task["blocks"]
+    ]
+    diagnostics = batch.diagnostics
+    assert diagnostics["integer_minimum"] == min(
+        block["integer_minimum"] for block in blocks
+    )
+    assert diagnostics["integer_maximum"] == max(
+        block["integer_maximum"] for block in blocks
+    )
+    assert diagnostics["total_nonzero_coefficients"] == sum(
+        block["nonzero_coefficients"] for block in blocks
+    )
+    assert diagnostics["total_nonzero_to_zero"] == sum(
+        block["nonzero_to_zero"] for block in blocks
+    )
+    assert diagnostics["total_nonzero_to_zero_rate"] == pytest.approx(
+        diagnostics["total_nonzero_to_zero"]
+        / diagnostics["total_nonzero_coefficients"]
+    )
+    unary_rates = [
+        block["unary_reference_perturbation_survival_rate"]
+        for block in blocks
+    ]
+    pair_rates = [
+        block["pairwise_perturbation_survival_rate"] for block in blocks
+    ]
+    assert diagnostics["minimum_unary_perturbation_survival_rate"] == min(
+        unary_rates
+    )
+    assert diagnostics["mean_unary_perturbation_survival_rate"] == pytest.approx(
+        np.mean(unary_rates)
+    )
+    assert diagnostics["minimum_pairwise_perturbation_survival_rate"] == min(
+        pair_rates
+    )
+    assert diagnostics["mean_pairwise_perturbation_survival_rate"] == pytest.approx(
+        np.mean(pair_rates)
+    )
+    assert diagnostics["learned_K_nonzero_before_quantization"] == 1
+    assert diagnostics["learned_K_nonzero_after_quantization"] == 1
+    assert diagnostics["learned_K_survival_rate"] == 1.0
+    assert diagnostics["exact_zero_to_nonzero"] == 0
+
+
 def test_blockwise_map_keeps_illegal_empty_board_without_oracle_replacement() -> None:
     n = 4
     bits = n * n
@@ -162,6 +307,106 @@ def test_blockwise_map_keeps_illegal_empty_board_without_oracle_replacement() ->
     assert batch.diagnostics["nqueens_oracle_filtering"] is False
     assert batch.diagnostics["post_cim_gibbs_sweeps"] == 0
     assert batch.diagnostics["post_cim_local_moves"] == 0
+
+
+def test_all_returned_keeps_every_aligned_row_with_duplicates() -> None:
+    bits = 16
+    empty = np.zeros(bits, dtype=np.int8)
+    full = np.ones(bits, dtype=np.int8)
+
+    def callback(request):
+        assert request.sample_number == 10
+        assert request.sort_solutions is False
+        assert request.matrix.shape == (40, 40)
+        rows = []
+        for row_index in range(10):
+            first = _physical(empty if row_index < 4 else full, 4)
+            second = _physical(empty, 4)
+            if row_index == 0:
+                second = second.copy()
+                second[-1] *= -1
+            rows.append(np.concatenate([first, second]))
+        return np.stack(rows)
+
+    with TemporaryDirectory() as directory:
+        sampler = BinaryCIMSampler(
+            backend=FakeCIMBackend(callback),
+            evidence_dir=directory,
+            task_prefix="all_returned",
+            reference_spins=4,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+            sample_number=10,
+            candidate_policy="all_returned",
+        )
+        batch = sampler.sample(
+            _zero_energy(bits),
+            perturbations=2,
+            temperature=1.0,
+            rng=np.random.default_rng(12),
+            step=0,
+        )
+
+    assert batch.states.shape == (19, bits)
+    assert sorted(np.bincount(batch.source_perturbation_ids).tolist()) == [9, 10]
+    assert int(np.sum(batch.states.sum(axis=1) == 0)) == 13
+    diagnostics = batch.diagnostics
+    assert diagnostics["candidate_policy"] == "all_returned"
+    assert diagnostics["all_returned_samples_used"] is True
+    assert diagnostics["returned_block_rows"] == 20
+    assert diagnostics["reference_aligned_candidates"] == 19
+    assert diagnostics["reference_misaligned_candidates"] == 1
+    assert diagnostics["discarded_aligned_candidates"] == 0
+    assert diagnostics["retained_states"] == 19
+    assert diagnostics["all_zero_retained_count"] == 13
+    blocks = diagnostics["task_records"][0]["blocks"]
+    assert sorted(block["retained_rows"] for block in blocks) == [9, 10]
+    assert all(block["discarded_aligned_rows"] == 0 for block in blocks)
+
+
+def test_n8_all_returned_15_by_100_produces_1500_negative_rows() -> None:
+    def callback(request):
+        block_count = request.matrix.shape[0] // 68
+        one_block = _physical(np.zeros(64, dtype=np.int8), 4)
+        row = np.tile(one_block, block_count)
+        return np.repeat(row[None, :], 100, axis=0)
+
+    backend = FakeCIMBackend(callback)
+    with TemporaryDirectory() as directory:
+        sampler = BinaryCIMSampler(
+            backend=backend,
+            evidence_dir=directory,
+            task_prefix="n8_allrows_15x100",
+            reference_spins=4,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+            sample_number=100,
+            max_physical_spins=1000,
+            requested_device_profile="spqc-1000",
+            candidate_policy="all_returned",
+            maximum_remote_tasks=2,
+        )
+        batch = sampler.sample(
+            _zero_energy(64),
+            perturbations=15,
+            temperature=1.0,
+            rng=np.random.default_rng(1210),
+            step=0,
+        )
+
+    assert len(backend.requests) == 2
+    assert [request.matrix.shape for request in backend.requests] == [
+        (952, 952),
+        (68, 68),
+    ]
+    assert batch.states.shape == (1500, 64)
+    np.testing.assert_array_equal(
+        np.bincount(batch.source_perturbation_ids), np.full(15, 100)
+    )
+    assert batch.diagnostics["tasks"] == 2
+    assert batch.diagnostics["returned_block_rows"] == 1500
+    assert batch.diagnostics["reference_aligned_candidates"] == 1500
+    assert batch.diagnostics["all_zero_retained_count"] == 1500
 
 
 def test_104_n8_perturbations_use_13_full_550_tasks() -> None:
