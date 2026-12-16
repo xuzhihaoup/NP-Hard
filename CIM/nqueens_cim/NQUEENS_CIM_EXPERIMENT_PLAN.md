@@ -548,11 +548,133 @@ outputs/n8-clues0to7-nonnested-packed-1000-real-20261215/
 “所有任意线索组合的准确率为 100%”。若要估计泛化准确率，应从 92 个合法终局
 随机生成更多不同线索子集，冻结采样规则后批量统计。
 
+### 9.6 本地 Gibbs 推理基线
+
+仓库还保留了一个独立的 60 轮本地 Gibbs 训练模型：
+
+```text
+outputs/n8-gibbs-pcd15-r2000-x60-local-20261214/model.pt
+```
+
+它不是当前 80 轮真实 CIM 权重，而是用于研究浮点 Boltzmann 采样与退火搜索的
+对照模型。对任意格子 $i$，固定其他 63 个格子时定义：
+
+$$
+\Delta_i(x_{-i})
+=
+E(x_i=1,x_{-i})-E(x_i=0,x_{-i})
+=
+B_i+\sum_{j\ne i}K_{ij}x_j.
+$$
+
+单点 Gibbs 条件概率为：
+
+$$
+P(x_i=1\mid x_{-i})
+=
+\frac{1}{1+\exp(\Delta_i/T)}
+=
+\operatorname{sigmoid}\left(-\frac{\Delta_i}{T}\right).
+$$
+
+一次 sweep 的定义是：每条链独立随机打乱全部 64 个格子，然后依次更新每个
+格子一次。后更新的格子使用该 sweep 中已经更新过的最新棋盘状态。因此 1 sweep
+等于每条链执行 64 次单格条件采样，不是把 64 个格子并行同步更新。
+
+#### 9.6.1 固定温度 Gibbs 分布推理
+
+固定温度实验用于评价模型在 $T=1$ 下的经验 Boltzmann 分布，而不是专门寻找
+MAP 解。冻结配置为：
+
+| 配置 | 数值 |
+|---|---:|
+| 独立链 | 104 |
+| 初始状态 | 独立 Bernoulli(0.5) |
+| 温度 | 1.0 |
+| burn-in | 5000 sweeps |
+| 每链保留状态 | 2000 |
+| thinning | 每 5 sweeps 保存一次 |
+| 总保留状态 | 208,000 |
+| 合法性筛选 | 无 |
+| CIM 任务 | 0 |
+
+burn-in 后，每条链继续维护自己的当前 64-bit 状态；每运行 5 个完整 sweeps
+保存一次，直到每链得到 2000 个状态。全部 208,000 个状态按出现次数统计，不
+去重。为了给出一个确定棋盘，程序另外从全部保存状态中按原始浮点能量选择首个
+最低者，但 N 皇后合法性不参与选择。
+
+已完成结果：
+
+| 指标 | 结果 |
+|---|---:|
+| 总状态数 | 208,000 |
+| 合法状态 | 426 |
+| 经验合法率 | 0.2048% |
+| 空棋盘 | 0 |
+| 最低样本能量 | -6.7059590 |
+| 最低能量样本是否合法 | 是 |
+
+结果目录：
+
+```text
+outputs/n8-gibbs-x60-local-t1-c104-r2000-20261214/
+```
+
+#### 9.6.2 退火 Gibbs 求解推理
+
+退火实验用于寻找模型低能解，不能解释为 $T=1$ 分布样本。使用 104 条新的随机
+初态链，温度序列为：
+
+$$
+1.0
+\rightarrow0.8
+\rightarrow0.6
+\rightarrow0.4
+\rightarrow0.25
+\rightarrow0.15
+\rightarrow0.10
+\rightarrow0.05.
+$$
+
+每个温度运行 500 sweeps，因此每条链总计：
+
+$$
+8\times500=4000\text{ sweeps}.
+$$
+
+温度切换时继续使用该链的当前状态，不会从历史最低能量状态重新启动。与此同时，
+每条链从开始到结束持续保存自己见过的最低能量棋盘。全部温度结束后，从 104 个
+链历史最优状态中按浮点能量选择最低者。
+
+已完成结果：
+
+| 指标 | 结果 |
+|---|---:|
+| 链数 | 104 |
+| 历史最低候选 | 104 |
+| 合法候选 | 104/104 |
+| 最终最低能量 | -6.7059590 |
+| 合法性筛选或修复 | 无 |
+
+结果目录：
+
+```text
+outputs/n8-gibbs-x60-local-anneal-c104-20261214/
+```
+
+固定温度和退火推理回答的问题不同：
+
+| 推理方式 | 回答的问题 |
+|---|---|
+| 固定温度 $T=1$ | 模型分布为合法棋盘分配了多少经验概率质量 |
+| 退火 Gibbs | 随机搜索能否到达模型的合法低能区域 |
+
 ## 10. 推理 GIF 与可视化证据
 
 ### 10.1 Gibbs 与 CIM 状态更新方式对比
 
-空棋盘和两个线索版本都使用同一个 80 轮模型：
+空棋盘和两个线索版本都使用同一个 80 轮真实 CIM 训练模型。这里的 Gibbs 只是
+为了可视化状态更新过程，与 9.6 节的 104 链正式基线不是同一实验：
 
 - 左侧是真实单链、随机扫描、单点退火 Gibbs 轨迹；
 - 右侧是真实 CIM 已返回结果的离线重放；
@@ -567,7 +689,9 @@ outputs/n8-inference-gifs-20261215/
 
 其中空棋盘 Gibbs 用 112 sweeps、7168 次单格更新首次到达合法终局；两个线索
 版本用 144 sweeps、8928 次单格更新首次到达合法终局。右侧 CIM 都只显示一个
-可见状态跳变。
+可见状态跳变。GIF 左侧使用单链、seed 0、从输入棋盘开始的退火轨迹，温度按
+单格更新次数从 1.2 几何下降到 0.03，并在每个完整 sweep 后检查是否首次到达
+合法终局。该提前停止仅用于结束动画，不属于 9.6.2 节的正式退火评估协议。
 
 ### 10.2 0～7 线索 2×4 GIF
 
@@ -624,12 +748,16 @@ $$
 | `src/nqueens_cim/training.py` | 正负相矩匹配、Adam、checkpoint 与指标 |
 | `src/nqueens_cim/cardinality_probe.py` | 精确枚举 118,969 个无冲突部分棋盘 |
 | `src/nqueens_cim/inference.py` | 零扰动正式推理契约与候选选择 |
+| `src/nqueens_cim/gibbs_sampling.py` | 随机扫描单点 Gibbs kernel 与 persistent chains |
+| `src/nqueens_cim/local_gibbs_inference.py` | 固定温度和退火 Gibbs 推理 |
 | `scripts/run_real_cim_training.py` | 通用真实 CIM 训练入口 |
 | `scripts/continue_rawfreq_to_80.py` | 60→80 轮精确续训 |
 | `scripts/run_rawfreq80_cim_inference.py` | 80 轮模型零线索正式推理 |
 | `scripts/run_two_clue_cim_inference.py` | 固定两个线索的条件推理 |
 | `scripts/run_clue_sweep_cim_inference.py` | 0～7 嵌套线索打包推理 |
 | `scripts/run_nonnested_clue_sweep_cim_inference.py` | 0～7 非嵌套线索打包推理 |
+| `scripts/run_local_gibbs_inference.py` | 本地 Gibbs 推理通用 CLI |
+| `scripts/run_n8_local_gibbs_x60_inference.sh` | 60 轮 Gibbs 模型正式推理命令 |
 | `scripts/render_nqueens_inference_gifs.py` | Gibbs 与 CIM 对比 GIF |
 | `scripts/render_clue_sweep_cim_gif.py` | 嵌套线索 2×4 GIF |
 | `scripts/render_nonnested_clue_sweep_cim_gif.py` | 非嵌套线索 2×4 GIF |
@@ -707,7 +835,24 @@ bash scripts/run_n8_nonnested_clue_sweep_1000.sh preflight
 bash scripts/run_n8_nonnested_clue_sweep_1000.sh inference-run
 ```
 
-### 13.7 重新渲染 GIF
+### 13.7 本地 Gibbs 固定温度和退火推理
+
+固定温度 $T=1$ 分布推理：
+
+```bash
+bash scripts/run_n8_local_gibbs_x60_inference.sh distribution-run
+```
+
+退火 Gibbs 求解推理：
+
+```bash
+bash scripts/run_n8_local_gibbs_x60_inference.sh anneal-run
+```
+
+两项实验都只使用本地 CPU 浮点计算，不读取 Kaiwu 凭据，也不消耗真实 CIM
+任务。若结果目录已经完整存在，脚本会读取并输出已有结果，不会重复运行。
+
+### 13.8 重新渲染 GIF
 
 ```bash
 export PYTHONPATH=.:src:../cram4x4_cim/src:../cram9x9_cim/src
@@ -758,6 +903,9 @@ outputs/n8-rawfreq-x80-zero104-r2000-1000-real-20261215/
 outputs/n8-x80-two-clue-zero104-r2000-1000-real-20261215/
 outputs/n8-clues0to7-packed-1000-real-20261215/
 outputs/n8-clues0to7-nonnested-packed-1000-real-20261215/
+outputs/n8-gibbs-pcd15-r2000-x60-local-20261214/
+outputs/n8-gibbs-x60-local-t1-c104-r2000-20261214/
+outputs/n8-gibbs-x60-local-anneal-c104-20261214/
 outputs/n8-inference-gifs-20261215/
 ```
 
