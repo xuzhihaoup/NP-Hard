@@ -364,6 +364,72 @@ def test_all_returned_keeps_every_aligned_row_with_duplicates() -> None:
     assert all(block["discarded_aligned_rows"] == 0 for block in blocks)
 
 
+def test_deduplicated_all_returned_averages_block_supports() -> None:
+    """A^8 B^2 and A C^9 must produce A=.5, B=.25, C=.25."""
+
+    bits = 16
+    state_a = np.zeros(bits, dtype=np.int8)
+    state_b = np.ones(bits, dtype=np.int8)
+    state_c = np.zeros(bits, dtype=np.int8)
+    state_c[0] = 1
+
+    def callback(request):
+        assert request.sample_number == 10
+        rows = []
+        for row_index in range(10):
+            first = _physical(state_a if row_index < 8 else state_b, 4)
+            second = _physical(state_a if row_index == 0 else state_c, 4)
+            rows.append(np.concatenate([first, second]))
+        return np.stack(rows)
+
+    with TemporaryDirectory() as directory:
+        sampler = BinaryCIMSampler(
+            backend=FakeCIMBackend(callback),
+            evidence_dir=directory,
+            task_prefix="deduplicated_all_returned",
+            reference_spins=4,
+            unary_scale=0.0,
+            pairwise_scale=0.0,
+            sample_number=10,
+            candidate_policy="deduplicated_all_returned",
+        )
+        batch = sampler.sample(
+            _zero_energy(bits),
+            perturbations=2,
+            temperature=1.0,
+            rng=np.random.default_rng(1214),
+            step=0,
+        )
+
+    assert batch.states.shape == (4, bits)
+    np.testing.assert_array_equal(
+        np.bincount(batch.source_perturbation_ids), [2, 2]
+    )
+    np.testing.assert_allclose(batch.sample_weights, np.full(4, 0.25))
+    probabilities = {}
+    for state, weight in zip(
+        batch.states, batch.sample_weights, strict=True
+    ):
+        key = state.tobytes()
+        probabilities[key] = probabilities.get(key, 0.0) + float(weight)
+    assert probabilities == {
+        state_a.tobytes(): 0.5,
+        state_b.tobytes(): 0.25,
+        state_c.tobytes(): 0.25,
+    }
+    diagnostics = batch.diagnostics
+    assert diagnostics["duplicates_removed_within_perturbation"] is True
+    assert diagnostics["duplicates_preserved"] is False
+    assert diagnostics["retained_states"] == 4
+    assert diagnostics["reference_aligned_candidates"] == 20
+    assert diagnostics["discarded_aligned_candidates"] == 16
+    assert diagnostics["within_perturbation_duplicate_rows"] == 16
+    assert diagnostics["within_perturbation_duplicate_rate"] == 0.8
+    assert diagnostics["all_zero_distribution_mass"] == 0.5
+    blocks = diagnostics["task_records"][0]["blocks"]
+    assert [block["training_retained_rows"] for block in blocks] == [2, 2]
+
+
 def test_n8_all_returned_15_by_100_produces_1500_negative_rows() -> None:
     def callback(request):
         block_count = request.matrix.shape[0] // 68

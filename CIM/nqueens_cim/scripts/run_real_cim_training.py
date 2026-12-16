@@ -552,12 +552,24 @@ def _build_manifest(
     current_sources: dict[str, str],
     reviewed_preflight: dict[str, Any],
 ) -> dict[str, Any]:
-    if args.candidate_policy == "all_returned":
+    if args.candidate_policy in {
+        "all_returned",
+        "deduplicated_all_returned",
+    }:
+        deduplicated = args.candidate_policy == "deduplicated_all_returned"
         negative_phase = {
-            "estimator": "factor-perturbed-all-returned-frequency",
+            "estimator": (
+                "factor-perturbed-per-block-deduplicated-support"
+                if deduplicated
+                else "factor-perturbed-all-returned-frequency"
+            ),
             "one_winner_per_independent_perturbation": False,
-            "all_reference_aligned_rows_retained": True,
-            "duplicates_preserved": True,
+            "all_reference_aligned_rows_retained": not deduplicated,
+            "all_reference_aligned_unique_states_retained": True,
+            "duplicates_preserved": not deduplicated,
+            "duplicates_removed_within_perturbation": deduplicated,
+            "equal_total_weight_per_perturbation": deduplicated,
+            "equal_weight_within_each_deduplicated_support": deduplicated,
             "reference_misaligned_rows_rejected": True,
             "nqueens_oracle_filtering": False,
             "gibbs_correction": False,
@@ -659,11 +671,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sample-number", type=int, default=1000)
     parser.add_argument(
         "--candidate-policy",
-        choices=("blockwise_map", "all_returned"),
+        choices=(
+            "blockwise_map",
+            "all_returned",
+            "deduplicated_all_returned",
+        ),
         default="blockwise_map",
         help=(
             "blockwise_map keeps one perturbed integer minimum per block; "
-            "all_returned keeps every reference-aligned row with duplicates"
+            "all_returned keeps every reference-aligned row with duplicates; "
+            "deduplicated_all_returned keeps each distinct aligned state once "
+            "per perturbation and weights perturbations equally"
         ),
     )
     parser.add_argument("--reference-spins", type=int, default=4)

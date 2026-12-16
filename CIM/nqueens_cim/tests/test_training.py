@@ -72,6 +72,26 @@ class AllReturnedFixedSampler:
 
 
 @dataclass
+class WeightedFixedSampler:
+    states: np.ndarray
+    weights: np.ndarray
+    remote_tasks_used: int = 0
+    task_prefix: str = "weighted_fake"
+
+    def sample(self, energy, *, perturbations, temperature, rng, step):
+        del energy, perturbations, temperature, rng, step
+        return type(
+            "Batch",
+            (),
+            {
+                "states": np.asarray(self.states, dtype=np.int8),
+                "sample_weights": np.asarray(self.weights, dtype=np.float64),
+                "diagnostics": {"evidence": "weighted-fake"},
+            },
+        )()
+
+
+@dataclass
 class CheckpointAssertingLogger:
     output: Path
     calls: list[tuple[int, dict[str, float | int]]] = field(default_factory=list)
@@ -146,6 +166,43 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(metric["sampler"]["candidate_policy"], "all_returned")
         self.assertEqual(metric["sampler"]["perturbations"], 2)
         self.assertEqual(metric["sampler"]["retained_states"], 5)
+
+    def test_sampler_weights_control_negative_moments(self) -> None:
+        state_a = np.zeros(16, dtype=np.int8)
+        state_b = np.ones(16, dtype=np.int8)
+        state_c = self.positives[0]
+        weighted = WeightedFixedSampler(
+            np.stack([state_a, state_b, state_c]),
+            np.asarray([0.5, 0.25, 0.25]),
+        )
+        repeated = AllReturnedFixedSampler(
+            np.stack([state_a, state_a, state_b, state_c])
+        )
+        config = TrainingConfig(
+            steps=1,
+            perturbations_per_step=2,
+            learning_rate=0.03,
+            seed=1214,
+        )
+        weighted_model = BinaryBM(4)
+        repeated_model = BinaryBM(4)
+        with TemporaryDirectory() as first, TemporaryDirectory() as second:
+            weighted_result = train(
+                weighted_model, self.positives, weighted, first, config
+            )
+            repeated_result = train(
+                repeated_model, self.positives, repeated, second, config
+            )
+        torch.testing.assert_close(weighted_model.K, repeated_model.K)
+        torch.testing.assert_close(weighted_model.B, repeated_model.B)
+        self.assertAlmostEqual(
+            weighted_result.history[0]["negative_weight_effective_rows"],
+            8.0 / 3.0,
+        )
+        self.assertAlmostEqual(
+            repeated_result.history[0]["negative_weight_effective_rows"],
+            4.0,
+        )
 
     def test_round_metrics_cover_conflicts_diversity_and_modes(self) -> None:
         negatives = np.stack(

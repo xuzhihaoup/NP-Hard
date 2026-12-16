@@ -1,8 +1,8 @@
 """Moment-matching training for the fully visible binary N-Queens model.
 
 The N-Queens rules are used only to validate the positive data and to report
-metrics. Every binary state returned by the negative-phase sampler contributes
-to the model expectation, including illegal boards.
+metrics. Every retained binary state contributes to the model expectation with
+the sampler-supplied probability weight, including illegal boards.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from .problem import is_valid_board
 
 class BinarySampleBatchLike(Protocol):
     states: np.ndarray
+    sample_weights: np.ndarray | None
     diagnostics: dict[str, Any]
 
 
@@ -129,6 +130,12 @@ def _sampler_signature(sampler: BinaryNegativeSampler) -> dict[str, Any]:
         "candidate_policy",
         "task_prefix",
         "maximum_remote_tasks",
+        "chains",
+        "initial_burn_in_sweeps",
+        "adaptation_sweeps",
+        "samples_per_chain",
+        "thinning_sweeps",
+        "random_scan",
     )
     signature: dict[str, Any] = {"type": type(sampler).__qualname__}
     for name in names:
@@ -146,6 +153,32 @@ def _sampler_signature(sampler: BinaryNegativeSampler) -> dict[str, Any]:
     return signature
 
 
+def _sampler_state_dict(sampler: BinaryNegativeSampler) -> dict[str, Any] | None:
+    """Return optional state needed to resume a persistent sampler exactly."""
+
+    state_dict = getattr(sampler, "state_dict", None)
+    if state_dict is None:
+        return None
+    state = state_dict()
+    if state is not None and not isinstance(state, dict):
+        raise TypeError("sampler.state_dict() must return a dict or None")
+    return state
+
+
+def _load_sampler_state_dict(
+    sampler: BinaryNegativeSampler,
+    state: dict[str, Any] | None,
+) -> None:
+    """Restore a persistent sampler, rejecting unsupported saved state."""
+
+    load_state_dict = getattr(sampler, "load_state_dict", None)
+    if state is None:
+        return
+    if load_state_dict is None:
+        raise ValueError("checkpoint contains state for a stateless sampler")
+    load_state_dict(state)
+
+
 def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     torch.save(payload, temporary)
@@ -161,8 +194,56 @@ def _atomic_json(payload: dict[str, Any], path: Path) -> None:
     temporary.replace(path)
 
 
-def _mean_energy(energy: BinaryEnergy, states: np.ndarray) -> float:
-    return float(np.asarray(energy.evaluate(states), dtype=np.float64).mean())
+def _mean_energy(
+    energy: BinaryEnergy,
+    states: np.ndarray,
+    weights: np.ndarray | None = None,
+) -> float:
+    values = np.asarray(energy.evaluate(states), dtype=np.float64)
+    if weights is None:
+        return float(values.mean())
+    return float(np.asarray(weights, dtype=np.float64) @ values)
+
+
+def _normalized_sample_weights(
+    sampled: BinarySampleBatchLike,
+    sample_count: int,
+) -> np.ndarray:
+    """Use sampler distribution weights, falling back to uniform rows."""
+
+    raw = getattr(sampled, "sample_weights", None)
+    if raw is None:
+        return np.full(sample_count, 1.0 / sample_count, dtype=np.float64)
+    weights = np.asarray(raw, dtype=np.float64).reshape(-1)
+    if (
+        weights.shape != (sample_count,)
+        or not np.isfinite(weights).all()
+        or np.any(weights < 0)
+        or not np.isclose(weights.sum(), 1.0, atol=1e-12, rtol=0.0)
+    ):
+        raise RuntimeError(
+            "negative sampler weights must be finite, nonnegative, and sum to one"
+        )
+    return weights
+
+
+def _weighted_state_diversity(
+    states: np.ndarray,
+    weights: np.ndarray,
+) -> dict[str, float | int]:
+    """Diversity of the weighted distribution used by moment matching."""
+
+    _, inverse = np.unique(states, axis=0, return_inverse=True)
+    probabilities = np.bincount(inverse, weights=weights)
+    probabilities = probabilities[probabilities > 0]
+    return {
+        "unique_state_count": int(len(probabilities)),
+        "entropy_nats": float(
+            -np.sum(probabilities * np.log(probabilities))
+        ),
+        "inverse_simpson": float(1.0 / np.square(probabilities).sum()),
+        "maximum_state_frequency": float(probabilities.max()),
+    }
 
 
 def binary_pseudolikelihood_nll(
@@ -231,6 +312,7 @@ def _checkpoint_payload(
     history: list[dict[str, Any]],
     seconds: float,
     remote_tasks_used: int,
+    sampler_state: dict[str, Any] | None,
 ) -> dict[str, Any]:
     return {
         "K": model.K.detach().cpu(),
@@ -245,6 +327,7 @@ def _checkpoint_payload(
         "history": history,
         "seconds": float(seconds),
         "remote_tasks_used": int(remote_tasks_used),
+        "sampler_state": sampler_state,
     }
 
 
@@ -348,6 +431,7 @@ def train(
         previous_seconds = float(saved.get("seconds", 0.0))
         if hasattr(sampler, "remote_tasks_used"):
             sampler.remote_tasks_used = int(saved.get("remote_tasks_used", 0))
+        _load_sampler_state_dict(sampler, saved.get("sampler_state"))
     else:
         initial = _checkpoint_payload(
             model=model,
@@ -360,6 +444,7 @@ def train(
             history=history,
             seconds=0.0,
             remote_tasks_used=int(getattr(sampler, "remote_tasks_used", 0)),
+            sampler_state=_sampler_state_dict(sampler),
         )
         _atomic_torch_save(initial, checkpoints / "initial.pt")
         _atomic_torch_save(initial, latest)
@@ -392,8 +477,11 @@ def train(
             raise RuntimeError(
                 "negative sampler must return a nonempty binary state matrix"
             )
+        negative_weights = _normalized_sample_weights(sampled, len(negatives))
         # Deliberately no N-Queens legality filter here.
-        negative_pair, negative_unary = _moments(negatives, pairs)
+        negative_pair, negative_unary = _moments(
+            negatives, pairs, weights=negative_weights
+        )
         pair_gradient = (positive_pair - negative_pair) / config.temperature
         unary_gradient = (positive_unary - negative_unary) / config.temperature
         optimizer.zero_grad(set_to_none=True)
@@ -424,7 +512,8 @@ def train(
         conflict_counts = np.asarray(
             conflicts["total_attack_pairs"], dtype=np.int64
         )
-        diversity = empirical_diversity(negatives)
+        raw_diversity = empirical_diversity(negatives)
+        diversity = _weighted_state_diversity(negatives, negative_weights)
         coverage = mode_coverage(
             positives,
             negatives,
@@ -432,14 +521,28 @@ def train(
         )
         elapsed = previous_seconds + time.perf_counter() - started
         diagnostics = dict(getattr(sampled, "diagnostics", {}))
-        positive_mean_energy = _mean_energy(energy_before, positives)
-        negative_mean_energy = _mean_energy(energy_before, negatives)
+        positive_energies_before = np.asarray(
+            energy_before.evaluate(positives), dtype=np.float64
+        )
+        empty = np.zeros(width, dtype=np.int8)
+        empty_energy_before = float(energy_before.evaluate(empty))
+        positive_mean_energy = float(positive_energies_before.mean())
+        negative_mean_energy = _mean_energy(
+            energy_before, negatives, negative_weights
+        )
         negative_unique_states = int(len(np.unique(negatives, axis=0)))
         energy_after = model.to_binary_energy()
+        positive_energies_after = np.asarray(
+            energy_after.evaluate(positives), dtype=np.float64
+        )
+        empty_energy_after = float(energy_after.evaluate(empty))
         metric: dict[str, Any] = {
             "step": step,
             "positive_samples": int(len(positives)),
             "negative_samples": int(len(negatives)),
+            "negative_weight_effective_rows": float(
+                1.0 / np.square(negative_weights).sum()
+            ),
             "negative_unique_states": negative_unique_states,
             "negative_unique_ratio": float(
                 negative_unique_states / len(negatives)
@@ -448,6 +551,35 @@ def train(
             "negative_mean_energy_before_update": negative_mean_energy,
             "energy_gap_positive_minus_negative_before_update": float(
                 positive_mean_energy - negative_mean_energy
+            ),
+            "positive_minimum_energy_before_update": float(
+                positive_energies_before.min()
+            ),
+            "positive_maximum_energy_before_update": float(
+                positive_energies_before.max()
+            ),
+            "empty_energy_before_update": empty_energy_before,
+            "minimum_legal_minus_empty_energy_before_update": float(
+                positive_energies_before.min() - empty_energy_before
+            ),
+            "mean_legal_minus_empty_energy_before_update": float(
+                positive_energies_before.mean() - empty_energy_before
+            ),
+            "positive_minimum_energy_after_update": float(
+                positive_energies_after.min()
+            ),
+            "positive_mean_energy_after_update": float(
+                positive_energies_after.mean()
+            ),
+            "positive_maximum_energy_after_update": float(
+                positive_energies_after.max()
+            ),
+            "empty_energy_after_update": empty_energy_after,
+            "minimum_legal_minus_empty_energy_after_update": float(
+                positive_energies_after.min() - empty_energy_after
+            ),
+            "mean_legal_minus_empty_energy_after_update": float(
+                positive_energies_after.mean() - empty_energy_after
             ),
             "positive_pseudolikelihood_nll_before_update": (
                 positive_pseudolikelihood_before
@@ -479,16 +611,22 @@ def train(
             "maximum_absolute_B_after_update": float(
                 model.B.detach().abs().max().cpu()
             ),
-            "negative_valid_rate_reporting_only": float(validity.mean()),
+            "negative_valid_rate_reporting_only": float(
+                negative_weights @ validity.astype(np.float64)
+            ),
             "negative_valid_count_reporting_only": int(validity.sum()),
-            "negative_mean_queen_count": float(negatives.sum(axis=1).mean()),
+            "negative_mean_queen_count": float(
+                negative_weights @ negatives.sum(axis=1)
+            ),
             "negative_minimum_queen_count": int(negatives.sum(axis=1).min()),
             "negative_maximum_queen_count": int(negatives.sum(axis=1).max()),
-            "negative_mean_attack_pairs": float(conflict_counts.mean()),
+            "negative_mean_attack_pairs": float(
+                negative_weights @ conflict_counts
+            ),
             "negative_minimum_attack_pairs": int(conflict_counts.min()),
             "negative_maximum_attack_pairs": int(conflict_counts.max()),
             "negative_mean_row_attack_pairs": float(
-                np.asarray(conflicts["row_attack_pairs"]).mean()
+                negative_weights @ np.asarray(conflicts["row_attack_pairs"])
             ),
             "negative_minimum_row_attack_pairs": int(
                 np.asarray(conflicts["row_attack_pairs"]).min()
@@ -497,7 +635,7 @@ def train(
                 np.asarray(conflicts["row_attack_pairs"]).max()
             ),
             "negative_mean_column_attack_pairs": float(
-                np.asarray(conflicts["column_attack_pairs"]).mean()
+                negative_weights @ np.asarray(conflicts["column_attack_pairs"])
             ),
             "negative_minimum_column_attack_pairs": int(
                 np.asarray(conflicts["column_attack_pairs"]).min()
@@ -506,9 +644,8 @@ def train(
                 np.asarray(conflicts["column_attack_pairs"]).max()
             ),
             "negative_mean_descending_diagonal_attack_pairs": float(
-                np.asarray(
-                    conflicts["descending_diagonal_attack_pairs"]
-                ).mean()
+                negative_weights
+                @ np.asarray(conflicts["descending_diagonal_attack_pairs"])
             ),
             "negative_minimum_descending_diagonal_attack_pairs": int(
                 np.asarray(
@@ -521,9 +658,8 @@ def train(
                 ).max()
             ),
             "negative_mean_ascending_diagonal_attack_pairs": float(
-                np.asarray(
-                    conflicts["ascending_diagonal_attack_pairs"]
-                ).mean()
+                negative_weights
+                @ np.asarray(conflicts["ascending_diagonal_attack_pairs"])
             ),
             "negative_minimum_ascending_diagonal_attack_pairs": int(
                 np.asarray(
@@ -535,7 +671,7 @@ def train(
                     conflicts["ascending_diagonal_attack_pairs"]
                 ).max()
             ),
-            "negative_duplicate_rate": float(diversity["duplicate_rate"]),
+            "negative_duplicate_rate": float(raw_diversity["duplicate_rate"]),
             "negative_entropy_nats": float(diversity["entropy_nats"]),
             "negative_inverse_simpson": float(diversity["inverse_simpson"]),
             "negative_maximum_state_frequency": float(
@@ -572,6 +708,7 @@ def train(
             history=history,
             seconds=elapsed,
             remote_tasks_used=int(getattr(sampler, "remote_tasks_used", 0)),
+            sampler_state=_sampler_state_dict(sampler),
         )
         _atomic_torch_save(payload, checkpoints / f"step_{step:04d}.pt")
         _atomic_torch_save(payload, latest)

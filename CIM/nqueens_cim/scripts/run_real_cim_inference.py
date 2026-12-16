@@ -80,9 +80,11 @@ FROZEN_TRAINING_SAMPLER = {
 DEFAULT_TRAINING_PROTOCOL = "blockwise-map104x20"
 TRAINING_PROTOCOLS: dict[str, dict[str, Any]] = {
     DEFAULT_TRAINING_PROTOCOL: {
+        "training_kind": "real-cim",
         "training_run_id": FROZEN_TRAIN_RUN_ID,
         "inference_run_id": FROZEN_INFERENCE_RUN_ID,
         "inference_seed": 20261209,
+        "inference_sample_number": 1000,
         "training": FROZEN_TRAINING,
         "sampler": FROZEN_TRAINING_SAMPLER,
         "budget": {
@@ -96,9 +98,11 @@ TRAINING_PROTOCOLS: dict[str, dict[str, Any]] = {
         "remote_tasks": 160,
     },
     "all-returned15x20": {
+        "training_kind": "real-cim",
         "training_run_id": "nq8_allrows_p15r100x20_20261210",
         "inference_run_id": "nq8_allrows_zero104_20261211",
         "inference_seed": 20261211,
+        "inference_sample_number": 1000,
         "training": {
             "steps": 20,
             "perturbations_per_step": 15,
@@ -131,6 +135,46 @@ TRAINING_PROTOCOLS: dict[str, dict[str, Any]] = {
             "returned_rows_per_task": 100,
         },
         "remote_tasks": 40,
+    },
+    "local-gibbs15x2000x20": {
+        "training_kind": "local-gibbs",
+        "training_run_id": "nq8_gibbs_pcd15r2000x20_20261211",
+        "inference_run_id": "nq8_gibbs_zero104r2000_20261211",
+        "inference_seed": 20261212,
+        "inference_sample_number": 2000,
+        "training": {
+            "steps": 20,
+            "temperature": 1.0,
+            "learning_rate": 0.03,
+            "l2": 0.0,
+            "gradient_clip": 5.0,
+            "parameter_clip": 4.0,
+            "seed": 20261212,
+        },
+        "checkpoint_training": {
+            "steps": 20,
+            "perturbations_per_step": 15,
+            "temperature": 1.0,
+            "learning_rate": 0.03,
+            "l2": 0.0,
+            "gradient_clip": 5.0,
+            "parameter_clip": 4.0,
+            "seed": 20261212,
+        },
+        "sampler": {
+            "type": "persistent-single-site-gibbs",
+            "chains": 15,
+            "initial_burn_in_sweeps": 1000,
+            "adaptation_sweeps": 100,
+            "samples_per_chain": 2000,
+            "thinning_sweeps": 1,
+            "random_scan": True,
+            "samples_per_step": 30000,
+            "gumbel_perturbation": False,
+            "integer_quantization": False,
+            "nqueens_oracle_filtering": False,
+        },
+        "remote_tasks": 0,
     },
 }
 
@@ -223,6 +267,14 @@ def _validate_training_provenance(
     """Require the completed, reviewed 20-round N=8 training run."""
 
     manifest = _read_json_object(manifest_path, "training manifest")
+    if protocol.get("training_kind") == "local-gibbs":
+        return _validate_local_gibbs_training_provenance(
+            checkpoint,
+            checkpoint_payload,
+            manifest_path,
+            manifest,
+            protocol,
+        )
     configuration = manifest.get("configuration")
     if (
         manifest.get("schema") != "nqueens-real-cim-training-v2"
@@ -267,58 +319,38 @@ def _validate_training_provenance(
                 )
         manifest_metadata_correction = None
     else:
-        corrected_negative = {
-            "estimator": "factor-perturbed-all-returned-frequency",
-            "one_winner_per_independent_perturbation": False,
-            "all_reference_aligned_rows_retained": True,
-            "duplicates_preserved": True,
-            "reference_misaligned_rows_rejected": True,
-            "nqueens_oracle_filtering": False,
-            "gibbs_correction": False,
-            "local_repair": False,
-            "integer_map_selection": None,
-        }
-        stale_negative = {
-            "estimator": "one-winner-perturb-and-map",
-            "one_winner_per_independent_perturbation": True,
-            "nqueens_oracle_filtering": False,
-            "gibbs_correction": False,
-            "local_repair": False,
-            "integer_map_selection": "first-absolute-minimum-returned-row",
-        }
-        if negative == corrected_negative:
+        protocol_negative = protocol.get("negative_phase")
+        if protocol_negative is not None:
+            if negative != protocol_negative:
+                raise ValueError(
+                    "training all-returned negative-phase evidence is malformed"
+                )
             manifest_metadata_correction = None
-        elif negative == stale_negative:
-            manifest_metadata_correction = {
-                "field": "negative_phase",
-                "recorded": stale_negative,
-                "corrected_from_configuration_and_round_evidence": (
-                    corrected_negative
-                ),
-                "reason": (
-                    "the completed all-returned run predates the conditional "
-                    "manifest writer; immutable round evidence is authoritative"
-                ),
-            }
         else:
-            raise ValueError("training all-returned negative-phase evidence is malformed")
+            manifest_metadata_correction = _validate_legacy_all_returned_negative(
+                negative
+            )
 
     saved_config = checkpoint_payload.get("config", {})
     if not isinstance(saved_config, dict):
         raise ValueError("model.pt training config is malformed")
+    final_step = int(required_training["steps"]) - 1
     if any(
         saved_config.get(key) != value
         for key, value in required_training.items()
-    ) or int(checkpoint_payload.get("step", -1)) != 19:
-        raise ValueError("model.pt is not the final reviewed 20-round checkpoint")
+    ) or int(checkpoint_payload.get("step", -1)) != final_step:
+        raise ValueError("model.pt is not the final reviewed training checkpoint")
     history = checkpoint_payload.get("history")
+    expected_steps = int(required_training["steps"])
     if (
         not isinstance(history, list)
-        or len(history) != 20
+        or len(history) != expected_steps
         or not all(isinstance(item, dict) for item in history)
-        or [item.get("step") for item in history] != list(range(20))
+        or [item.get("step") for item in history] != list(range(expected_steps))
     ):
-        raise ValueError("model.pt history does not contain exactly 20 rounds")
+        raise ValueError(
+            "model.pt history does not contain the reviewed training rounds"
+        )
     metadata = checkpoint_payload.get("metadata", {})
     if not isinstance(metadata, dict):
         raise ValueError("model.pt metadata is malformed")
@@ -362,8 +394,8 @@ def _validate_training_provenance(
     metrics = _read_json_object(metrics_path, "training metrics")
     required_progress = {
         "status": "complete",
-        "completed_steps": 20,
-        "configured_steps": 20,
+        "completed_steps": expected_steps,
+        "configured_steps": expected_steps,
         "remote_tasks_used": protocol["remote_tasks"],
     }
     if any(progress.get(key) != value for key, value in required_progress.items()):
@@ -371,25 +403,29 @@ def _validate_training_provenance(
     if (
         metrics.get("status") != "complete"
         or metrics.get("n") != 8
-        or metrics.get("steps") != 20
+        or metrics.get("steps") != expected_steps
         or metrics.get("remote_tasks_used") != protocol["remote_tasks"]
         or metrics.get("history") != history
     ):
         raise ValueError("training metrics do not match the final model")
     if required_sampler["candidate_policy"] == "all_returned":
+        expected_perturbations = int(required_training["perturbations_per_step"])
+        tasks_per_step = int(required_budget["tasks_per_step"])
         for step, metric in enumerate(history):
             diagnostics = metric.get("sampler", {})
             if (
                 not isinstance(diagnostics, dict)
                 or diagnostics.get("candidate_policy") != "all_returned"
                 or diagnostics.get("all_returned_samples_used") is not True
-                or diagnostics.get("perturbations") != 15
-                or diagnostics.get("tasks") != 2
+                or diagnostics.get("perturbations") != expected_perturbations
+                or diagnostics.get("tasks") != tasks_per_step
                 or diagnostics.get("discarded_aligned_candidates") != 0
                 or diagnostics.get("retained_states")
                 != metric.get("negative_samples")
-                or int(metric.get("negative_samples", 0)) <= 15
-                or metric.get("remote_tasks_used") != (step + 1) * 2
+                or int(metric.get("negative_samples", 0))
+                <= expected_perturbations
+                or metric.get("remote_tasks_used")
+                != (step + 1) * tasks_per_step
             ):
                 raise ValueError(
                     f"training history step {step} is not all-returned evidence"
@@ -401,6 +437,184 @@ def _validate_training_provenance(
         "metrics_path": str(metrics_path.resolve()),
         "metrics_sha256": sha256_file(metrics_path),
         "manifest_metadata_correction": manifest_metadata_correction,
+    }
+
+
+def _validate_legacy_all_returned_negative(
+    negative: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Accept the two immutable manifest shapes used by older experiments."""
+
+    corrected_negative = {
+        "estimator": "factor-perturbed-all-returned-frequency",
+        "one_winner_per_independent_perturbation": False,
+        "all_reference_aligned_rows_retained": True,
+        "duplicates_preserved": True,
+        "reference_misaligned_rows_rejected": True,
+        "nqueens_oracle_filtering": False,
+        "gibbs_correction": False,
+        "local_repair": False,
+        "integer_map_selection": None,
+    }
+    stale_negative = {
+        "estimator": "one-winner-perturb-and-map",
+        "one_winner_per_independent_perturbation": True,
+        "nqueens_oracle_filtering": False,
+        "gibbs_correction": False,
+        "local_repair": False,
+        "integer_map_selection": "first-absolute-minimum-returned-row",
+    }
+    if negative == corrected_negative:
+        manifest_metadata_correction = None
+    elif negative == stale_negative:
+        manifest_metadata_correction = {
+            "field": "negative_phase",
+            "recorded": stale_negative,
+            "corrected_from_configuration_and_round_evidence": (
+                corrected_negative
+            ),
+            "reason": (
+                "the completed all-returned run predates the conditional "
+                "manifest writer; immutable round evidence is authoritative"
+            ),
+        }
+    else:
+        raise ValueError(
+            "training all-returned negative-phase evidence is malformed"
+        )
+    return manifest_metadata_correction
+
+
+def _validate_local_gibbs_training_provenance(
+    checkpoint: Path,
+    checkpoint_payload: dict[str, Any],
+    manifest_path: Path,
+    manifest: dict[str, Any],
+    protocol: dict[str, Any],
+) -> dict[str, Any]:
+    """Bind inference to the completed 20-round local Gibbs baseline."""
+
+    configuration = manifest.get("configuration")
+    if (
+        manifest.get("schema") != "nqueens-local-persistent-gibbs-training-v1"
+        or manifest.get("run_id") != protocol["training_run_id"]
+        or not isinstance(configuration, dict)
+        or configuration.get("n") != 8
+    ):
+        raise ValueError("model is not from the frozen local Gibbs training schema")
+    training = configuration.get("training")
+    sampler = configuration.get("sampler")
+    if not isinstance(training, dict) or not isinstance(sampler, dict):
+        raise ValueError("local Gibbs training configuration is malformed")
+    for key, value in protocol["training"].items():
+        if training.get(key) != value:
+            raise ValueError(f"local Gibbs manifest mismatch for training.{key}")
+    for key, value in protocol["sampler"].items():
+        if sampler.get(key) != value:
+            raise ValueError(f"local Gibbs manifest mismatch for sampler.{key}")
+    required_negative = {
+        "estimator": "persistent-single-site-gibbs",
+        "all_samples_retained": True,
+        "duplicates_preserved": True,
+        "gumbel_perturbation": False,
+        "integer_quantization": False,
+        "nqueens_oracle_filtering": False,
+        "local_repair": False,
+    }
+    if manifest.get("negative_phase") != required_negative:
+        raise ValueError("local Gibbs negative-phase evidence is malformed")
+
+    saved_config = checkpoint_payload.get("config")
+    if (
+        not isinstance(saved_config, dict)
+        or any(
+            saved_config.get(key) != value
+            for key, value in protocol["checkpoint_training"].items()
+        )
+        or int(checkpoint_payload.get("step", -1)) != 19
+    ):
+        raise ValueError("model.pt is not the final local Gibbs checkpoint")
+    history = checkpoint_payload.get("history")
+    if (
+        not isinstance(history, list)
+        or len(history) != 20
+        or not all(isinstance(item, dict) for item in history)
+        or [item.get("step") for item in history] != list(range(20))
+    ):
+        raise ValueError("local Gibbs model history does not contain 20 rounds")
+    metadata = checkpoint_payload.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ValueError("local Gibbs model metadata is malformed")
+    recorded_manifest = Path(str(metadata.get("manifest", ""))).expanduser()
+    if (
+        recorded_manifest.resolve() != manifest_path
+        or metadata.get("run_id") != manifest.get("run_id")
+        or metadata.get("data_sha256") != manifest.get("data_sha256")
+    ):
+        raise ValueError("local Gibbs model metadata differs from its manifest")
+
+    data_path = Path(str(manifest.get("data", ""))).expanduser()
+    if (
+        not data_path.is_file()
+        or manifest.get("data_sha256") != sha256_file(data_path)
+        or manifest.get("positive_solutions") != 92
+    ):
+        raise ValueError("local Gibbs training dataset evidence is missing or changed")
+    with np.load(data_path, allow_pickle=False) as archive:
+        if set(archive.files) != {"n", "solutions"}:
+            raise ValueError("local Gibbs dataset archive has unexpected arrays")
+        dataset_n = int(np.asarray(archive["n"]).item())
+        solutions = np.asarray(archive["solutions"], dtype=np.int8)
+    if dataset_n != 8 or not np.array_equal(solutions, enumerate_solutions(8)):
+        raise ValueError("local Gibbs dataset is not the complete labelled N=8 set")
+
+    progress_path = checkpoint.parent / "progress.json"
+    metrics_path = checkpoint.parent / "metrics.json"
+    progress = _read_json_object(progress_path, "local Gibbs progress")
+    metrics = _read_json_object(metrics_path, "local Gibbs metrics")
+    required_progress = {
+        "status": "complete",
+        "completed_steps": 20,
+        "configured_steps": 20,
+        "remote_tasks_used": 0,
+    }
+    if any(progress.get(key) != value for key, value in required_progress.items()):
+        raise ValueError("local Gibbs progress does not describe a complete run")
+    if (
+        metrics.get("status") != "complete"
+        or metrics.get("n") != 8
+        or metrics.get("steps") != 20
+        or metrics.get("remote_tasks_used") != 0
+        or metrics.get("history") != history
+    ):
+        raise ValueError("local Gibbs metrics do not match the final model")
+    for step, metric in enumerate(history):
+        diagnostics = metric.get("sampler")
+        expected_warmup = 1000 if step == 0 else 100
+        if (
+            not isinstance(diagnostics, dict)
+            or diagnostics.get("evidence") != "local-float-gibbs"
+            or diagnostics.get("hardware_generated") is not False
+            or diagnostics.get("candidate_policy") != "all_gibbs_samples"
+            or diagnostics.get("all_returned_samples_used") is not True
+            or diagnostics.get("nqueens_oracle_filtering") is not False
+            or diagnostics.get("chains") != 15
+            or diagnostics.get("samples_per_chain") != 2000
+            or diagnostics.get("retained_states") != 30000
+            or diagnostics.get("warmup_sweeps_executed") != expected_warmup
+            or metric.get("negative_samples") != 30000
+            or metric.get("remote_tasks_used") != 0
+        ):
+            raise ValueError(
+                f"training history step {step} is not local Gibbs evidence"
+            )
+    return {
+        "manifest": manifest,
+        "progress_path": str(progress_path.resolve()),
+        "progress_sha256": sha256_file(progress_path),
+        "metrics_path": str(metrics_path.resolve()),
+        "metrics_sha256": sha256_file(metrics_path),
+        "manifest_metadata_correction": None,
     }
 
 
@@ -432,7 +646,7 @@ def _reviewed_contract(
     protocol = _training_protocol(args.training_protocol)
     if (
         args.replicas != 104
-        or args.sample_number != 1000
+        or args.sample_number != protocol["inference_sample_number"]
         or args.maximum_remote_tasks != 8
         or args.seed != protocol["inference_seed"]
         or args.run_id != protocol["inference_run_id"]
@@ -466,7 +680,7 @@ def _reviewed_contract(
         "requested_device_profile": "spqc-1000",
         "blocks_per_task": 14,
         "planned_remote_tasks": 8,
-        "sample_number": 1000,
+        "sample_number": protocol["inference_sample_number"],
         "exact_zero_to_nonzero": 0,
     }
     for key, value in required_compiler.items():
@@ -926,14 +1140,14 @@ def main() -> int:
         raise SystemExit("maximum-remote-tasks must lie in [1,8]")
     if (
         args.replicas != 104
-        or args.sample_number != 1000
+        or args.sample_number != protocol["inference_sample_number"]
         or args.maximum_remote_tasks != 8
         or args.seed != protocol["inference_seed"]
         or args.run_id != protocol["inference_run_id"]
     ):
         raise SystemExit(
-            "reviewed stage-E inference is frozen to 104 replicas, "
-            "1000 rows/task, 8 remote tasks, and the selected protocol's "
+            "reviewed stage-E inference is frozen to 104 replicas, the "
+            "selected protocol's row count, 8 remote tasks, and its "
             f"seed/run id ({protocol['inference_seed']}, "
             f"{protocol['inference_run_id']})"
         )

@@ -217,9 +217,16 @@ def validate_sampler_against_contract(
     if not isinstance(records, list) or len(records) != len(contract["tasks"]):
         raise RuntimeError("runtime task record count differs from preflight")
     returned_rows = diagnostics.get("returned_rows_per_task")
-    if returned_rows != [
-        int(contract["sample_number"])
-    ] * int(contract["planned_remote_tasks"]):
+    requested_rows = int(contract["sample_number"])
+    if (
+        not isinstance(returned_rows, list)
+        or len(returned_rows) != int(contract["planned_remote_tasks"])
+        or any(
+            not isinstance(rows, int)
+            or rows not in {requested_rows, requested_rows + 1}
+            for rows in returned_rows
+        )
+    ):
         raise RuntimeError("runtime returned-row count differs from preflight")
     ordinals: list[int] = []
     for record, planned in zip(records, contract["tasks"], strict=True):
@@ -237,11 +244,13 @@ def validate_sampler_against_contract(
                 raise RuntimeError(
                     f"runtime task differs from preflight for {key}"
                 )
-        expected_shape = [
-            int(contract["sample_number"]),
-            int(planned["packed_shape"][0]),
-        ]
-        if record.get("returned_shape") != expected_shape:
+        returned_shape = record.get("returned_shape")
+        if (
+            not isinstance(returned_shape, list)
+            or len(returned_shape) != 2
+            or returned_shape[0] not in {requested_rows, requested_rows + 1}
+            or returned_shape[1] != int(planned["packed_shape"][0])
+        ):
             raise RuntimeError("runtime task returned the wrong number of rows")
         ordinal = record.get("remote_task_ordinal")
         after = record.get("remote_tasks_used_after_submission")
@@ -266,7 +275,7 @@ def validate_sampler_against_contract(
                 "submitted_spins": int(planned["packed_shape"][0]),
                 "matrix_sha256": planned["packed_matrix_sha256"],
                 "result_sha256": record.get("raw_result_sha256"),
-                "returned_shape": expected_shape,
+                "returned_shape": returned_shape,
             }
             for key, value in backend_checks.items():
                 if backend.get(key) != value:

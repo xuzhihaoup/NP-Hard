@@ -5,7 +5,9 @@ categorical one-hot conversion and never filters candidates with an N-Queens
 oracle. Independent perturbed Hamiltonians are packed block-diagonally into
 the device. ``blockwise_map`` retains one integer-energy minimum per
 perturbation; ``all_returned`` retains every reference-aligned returned row,
-including duplicates, so hardware frequencies contribute to the moments.
+including duplicates, so hardware frequencies contribute to the moments;
+``deduplicated_all_returned`` keeps each state once inside each perturbation
+and averages the resulting per-perturbation supports.
 """
 
 from __future__ import annotations
@@ -74,6 +76,7 @@ class BinarySampleBatch:
     states: np.ndarray
     source_perturbation_ids: np.ndarray
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    sample_weights: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         states = np.asarray(self.states, dtype=np.int8)
@@ -86,8 +89,21 @@ class BinarySampleBatch:
             raise ValueError("states must be a nonempty rank-2 binary array")
         if source.shape != (len(states),):
             raise ValueError("source perturbation ids must parallel states")
+        weights = self.sample_weights
+        if weights is not None:
+            weights = np.asarray(weights, dtype=np.float64).reshape(-1)
+            if (
+                weights.shape != (len(states),)
+                or not np.isfinite(weights).all()
+                or np.any(weights < 0)
+                or not np.isclose(weights.sum(), 1.0, atol=1e-12, rtol=0.0)
+            ):
+                raise ValueError(
+                    "sample_weights must be finite, nonnegative, and sum to one"
+                )
         object.__setattr__(self, "states", states)
         object.__setattr__(self, "source_perturbation_ids", source)
+        object.__setattr__(self, "sample_weights", weights)
 
 
 @dataclass
@@ -129,9 +145,14 @@ class BinaryCIMSampler:
             raise ValueError("sample_number must be in [10,2000]")
         if self.task_mode != "sampling":
             raise ValueError("binary negative-phase sampling requires Sampling mode")
-        if self.candidate_policy not in {"blockwise_map", "all_returned"}:
+        if self.candidate_policy not in {
+            "blockwise_map",
+            "all_returned",
+            "deduplicated_all_returned",
+        }:
             raise ValueError(
-                "candidate_policy must be blockwise_map or all_returned"
+                "candidate_policy must be blockwise_map, all_returned, or "
+                "deduplicated_all_returned"
             )
         if self.maximum_remote_tasks < 1 or self.remote_tasks_used < 0:
             raise ValueError("remote task budget and usage must be nonnegative")
@@ -358,7 +379,12 @@ class BinaryCIMSampler:
                     aligned_candidates, self.reference_spins
                 )
                 binary = spins_to_binary(logical)
-                retained[index] = binary
+                if self.candidate_policy == "deduplicated_all_returned":
+                    # Repeated rows from one physical call do not receive
+                    # repeated probability mass.  Keep the support once.
+                    retained[index] = np.unique(binary, axis=0)
+                else:
+                    retained[index] = binary
             if len(binary):
                 _, counts = np.unique(binary, axis=0, return_counts=True)
                 probabilities = counts.astype(np.float64) / len(binary)
@@ -379,7 +405,12 @@ class BinaryCIMSampler:
                     "reference_misaligned_rows": int((~aligned_mask).sum()),
                     "reference_alignment_rate": float(aligned_mask.mean()),
                     "retained_rows": int(len(binary)),
-                    "discarded_aligned_rows": 0,
+                    "training_retained_rows": int(
+                        len(retained.get(index, binary))
+                    ),
+                    "discarded_aligned_rows": int(
+                        len(binary) - len(retained.get(index, binary))
+                    ),
                     "unique_retained_states": unique_states,
                     "duplicate_rate": float(
                         1.0 - unique_states / len(binary)
@@ -746,6 +777,23 @@ class BinaryCIMSampler:
                 for index in range(perturbations)
             ]
         )
+        if self.candidate_policy == "deduplicated_all_returned":
+            # Average the per-perturbation distributions: every perturbation
+            # owns mass 1/P, divided uniformly over its unique returned states.
+            sample_weights = np.concatenate(
+                [
+                    np.full(
+                        len(retained[index]),
+                        1.0 / (perturbations * len(retained[index])),
+                        dtype=np.float64,
+                    )
+                    for index in range(perturbations)
+                ]
+            )
+        else:
+            sample_weights = np.full(
+                len(states), 1.0 / len(states), dtype=np.float64
+            )
         if self.candidate_policy == "blockwise_map" and len(states) != perturbations:
             raise RuntimeError(
                 "blockwise_map must retain exactly one state per perturbation"
@@ -774,7 +822,13 @@ class BinaryCIMSampler:
             "evidence": "real-cim",
             "hardware_generated": isinstance(self.backend, KaiwuBackend),
             "candidate_policy": self.candidate_policy,
-            "all_returned_samples_used": self.candidate_policy == "all_returned",
+            "all_returned_samples_used": self.candidate_policy
+            in {"all_returned", "deduplicated_all_returned"},
+            "duplicates_preserved": self.candidate_policy == "all_returned",
+            "duplicates_removed_within_perturbation": (
+                self.candidate_policy == "deduplicated_all_returned"
+            ),
+            "per_perturbation_total_weight": float(1.0 / perturbations),
             "nqueens_oracle_filtering": False,
             "post_cim_gibbs_sweeps": 0,
             "post_cim_local_moves": 0,
@@ -801,12 +855,40 @@ class BinaryCIMSampler:
                     for block in task["blocks"]
                 )
             ),
-            "discarded_aligned_candidates": 0,
+            "discarded_aligned_candidates": int(
+                sum(
+                    int(block.get("discarded_aligned_rows", 0))
+                    for task in task_records
+                    for block in task["blocks"]
+                )
+            ),
+            "within_perturbation_duplicate_rows": int(
+                sum(
+                    int(block.get("discarded_aligned_rows", 0))
+                    for task in task_records
+                    for block in task["blocks"]
+                )
+            ),
+            "within_perturbation_duplicate_rate": float(
+                sum(
+                    int(block.get("discarded_aligned_rows", 0))
+                    for task in task_records
+                    for block in task["blocks"]
+                )
+                / sum(
+                    int(block.get("reference_aligned_rows", 1))
+                    for task in task_records
+                    for block in task["blocks"]
+                )
+            ),
             "all_zero_retained_count": int(
                 np.sum(states.sum(axis=1) == 0)
             ),
             "all_zero_retained_rate": float(
                 np.mean(states.sum(axis=1) == 0)
+            ),
+            "all_zero_distribution_mass": float(
+                sample_weights @ (states.sum(axis=1) == 0)
             ),
             "tasks": len(task_records),
             "fresh_submissions": fresh_submissions,
@@ -875,7 +957,12 @@ class BinaryCIMSampler:
             "pre_registered_schedule_path": str(schedule_path.resolve()),
             "task_records": task_records,
         }
-        return BinarySampleBatch(states, source_ids, diagnostics)
+        return BinarySampleBatch(
+            states,
+            source_ids,
+            diagnostics,
+            sample_weights=sample_weights,
+        )
 
 
 __all__ = ["BinaryCIMSampler", "BinarySampleBatch"]
