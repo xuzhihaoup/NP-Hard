@@ -62,17 +62,18 @@ def load_results() -> tuple[dict[str, Any], list[np.ndarray], list[set[int]]]:
         raise ValueError("the clue sweep must contain eight blocks")
     boards: list[np.ndarray] = []
     clues: list[set[int]] = []
-    for expected, record in enumerate(blocks):
+    for block_index, record in enumerate(blocks):
         board = np.asarray(record["selected_state"], dtype=np.int8)
         clue_set = set(map(int, record["clue_indices_zero_based"]))
+        clue_count = int(record.get("clue_count", -1))
         if (
-            record.get("clue_count") != expected
-            or len(clue_set) != expected
+            clue_count < 0
+            or len(clue_set) != clue_count
             or board.shape != (64,)
             or not is_valid_board(board, 8)
             or not all(board[index] for index in clue_set)
         ):
-            raise ValueError(f"invalid clue-sweep block {expected}")
+            raise ValueError(f"invalid clue-sweep block {block_index}")
         boards.append(board)
         clues.append(clue_set)
     return payload, boards, clues
@@ -118,7 +119,13 @@ def render_frame(payload: dict[str, Any], boards: list[np.ndarray], clues: list[
         row, column = divmod(index, 4)
         x, y = X_POSITIONS[column], Y_POSITIONS[row]
         draw.rounded_rectangle((x - 15, y - 42, x + BOARD + 15, y + BOARD + 43), radius=12, fill=COLORS["panel"])
-        label = f"固定 {index} 个线索"
+        if payload.get("clue_schedule") == "seven-clues-eight-distinct-first-row-columns-v1":
+            first_row = sorted(cell for cell in clues[index] if cell < 8)
+            if len(first_row) != 1:
+                raise ValueError("distinct seven-clue board must fix exactly one row-1 queen")
+            label = f"7个线索 · 首行第 {first_row[0] + 1} 列"
+        else:
+            label = f"固定 {len(clues[index])} 个线索"
         centered(draw, x + BOARD / 2, y - 35, label, COLORS["ink"], font(17, True))
         if solved:
             displayed = boards[index]
@@ -137,9 +144,17 @@ def render_frame(payload: dict[str, Any], boards: list[np.ndarray], clues: list[
                 color = COLORS["cim"] if dot <= pulse % 8 else COLORS["waiting"]
                 draw.ellipse((x0, y + BOARD + 16, x0 + 8, y + BOARD + 24), fill=color)
     if solved:
-        centered(draw, WIDTH / 2, 721, "一次 516-spin 真实 CIM 返回：8 / 8 全部合法", COLORS["inferred"], font(17, True))
+        if payload.get("single_packed_remote_task") is False:
+            status = "零线索正式推理 + 条件打包任务：8 / 8 合法且终局各不相同"
+        else:
+            status = f"一次 {int(payload['packed_spins'])}-spin 真实 CIM 返回：8 / 8 全部合法"
+        centered(draw, WIDTH / 2, 721, status, COLORS["inferred"], font(17, True))
     else:
-        centered(draw, WIDTH / 2, 721, "同一次 1000-spin CIM 提交 · 8 个条件问题并行求解", COLORS["cim"], font(16, True))
+        if payload.get("single_packed_remote_task") is False:
+            status = "真实 CIM：零线索104 replicas + 1～7线索并行条件推理"
+        else:
+            status = "同一次 1000-spin CIM 提交 · 8 个条件问题并行求解"
+        centered(draw, WIDTH / 2, 721, status, COLORS["cim"], font(16, True))
     return image
 
 
@@ -155,11 +170,13 @@ def main() -> int:
         "schema": "nqueens-n8-clues0to7-packed-real-cim-gif-v1",
         "source_results": str((SOURCE / "results.json").resolve()),
         "source_results_sha256": sha256(SOURCE / "results.json"),
-        "single_packed_remote_task": True,
+        "single_packed_remote_task": bool(payload.get("single_packed_remote_task")),
         "packed_spins": int(payload["packed_spins"]),
         "returned_rows": int(payload["returned_rows"]),
-        "clue_counts": list(range(8)),
+        "clue_counts": [len(value) for value in clues],
         "all_eight_valid": True,
+        "unique_solution_count": int(len(np.unique(np.stack(boards), axis=0))),
+        "all_eight_distinct": bool(len(np.unique(np.stack(boards), axis=0)) == 8),
         "visible_cim_state_transitions": 1,
         "post_cim_gibbs_sweeps": 0,
         "post_cim_local_moves": 0,

@@ -204,15 +204,18 @@ def inference_run() -> int:
 
     restored: list[np.ndarray] = []
     block_results: list[dict[str, Any]] = []
-    for clue_count, (block, location, free, clues) in enumerate(
+    for block_index, (block, location, free, clues) in enumerate(
         zip(blocks, slices, free_indices, clue_indices, strict=True)
     ):
+        clue_count = int(len(clues))
         candidates = raw[:, location]
         integer_energies = np.asarray(matrix_energy(candidates, block), dtype=np.float64)
         selected_row = int(np.flatnonzero(integer_energies == integer_energies.min())[0])
         physical = candidates[selected_row]
         if not bool(multi_reference_alignment_mask(physical, REFERENCE_SPINS)):
-            raise RuntimeError(f"clue-count {clue_count} minimum has unaligned references")
+            raise RuntimeError(
+                f"block {block_index} with {clue_count} clues has unaligned references"
+            )
         logical = decode_multi_reference_spins(physical, REFERENCE_SPINS)
         free_state = spins_to_binary(logical).astype(np.int8)
         board = np.zeros(64, dtype=np.int8)

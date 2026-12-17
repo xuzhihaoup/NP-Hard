@@ -3,6 +3,44 @@
 这个子项目用全可见二值 Boltzmann 能量训练 N 皇后生成模型。每个棋盘格直接是
 一个 bit；模型从合法终局学习，不预先加入行、列、对角线规则。
 
+## 跨尺寸共享 BM 与本地 Gibbs
+
+[实验方案](NQUEENS_MULTISIZE_GIBBS_REVIEW_PLAN.md)中的 A～E 组使用独立入口。
+从 `CIM/nqueens_cim` 运行以下命令。脚本优先使用本机 Kaiwu 虚拟环境，也可用
+`NQUEENS_PYTHON` 指定 Python 解释器。需要 NumPy、PyTorch。系统有 cc 时会在
+临时目录编译 CPU 单点更新内核，缺少编译器时沿用 NumPy 实现。
+
+### 单次主方案训练、选步与测试
+
+```bash
+bash scripts/run_multisize_gibbs.sh train --output outputs/multi-A17
+bash scripts/run_multisize_gibbs.sh select --run outputs/multi-A17 --output outputs/multi-A17/validation
+bash scripts/run_multisize_gibbs.sh evaluate --checkpoint outputs/multi-A17/validation/best.pt --output outputs/multi-A17/test --sizes 8 12 16
+```
+
+默认每步按 6、7、8、9 阶分别采集 15 × 2,000 个负样本，统一更新共享网络和偏置，
+共 200 步。默认 L1 为 0.01。训练曲线见 `metrics.json`，`model.pt` 是末步权重。
+训练中断后在原命令末尾加 `--resume`，会恢复 Adam、各尺寸链尾和随机数状态。
+用 `--limit 20` 可先执行 20 步。需要在线记录时，配置 W&B 登录后加
+`--wandb online`，项目为 `CIM-NP`，运行 ID 取输出目录名。默认只做本地记录。
+
+选步使用 N=10 的 60 道固定题，比较第 50、100、150、200 步，平局选较早步。
+评估输出 `summary.json`、每尺寸题单和逐题记录。指定 `--sizes 20 30` 可在单独
+目录进行更大尺寸测试。用 `--cases 3 --empty-trials 1 --sweeps 3 --puzzle-seed 0`
+可在独立目录做小预算流程测试。评估中断后原命令会复用已完成的题目。
+
+### 按评审方案自动调参和批量对照
+
+```bash
+bash scripts/run_multisize_gibbs.sh tune --output outputs/multi-tuning
+bash scripts/run_multisize_gibbs.sh study --tuning outputs/multi-tuning/tuning.json --output outputs/multi-study
+```
+
+`tune` 用 seed 0 比较三个 L1 系数。随后 `study` 用选出的系数运行 A～E 各三次，
+默认评估 8、12、16 阶，可加 `--extended` 测试 20、30 阶。用 `--groups A` 可单独
+运行主方案。每个种子的权重、题单和统计保存在子目录，跨种子的均值、标准差和
+配对差值见 `study.json`。批量命令中断后使用相同命令续跑。不同预算使用独立输出目录。
+
 ## 当前已完成
 
 - N=4…8 的确定性完整解枚举与计数验证；
