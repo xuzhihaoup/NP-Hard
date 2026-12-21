@@ -7,8 +7,9 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import asdict
 import fcntl
-from functools import lru_cache
+from functools import lru_cache, partial
 import json
+import multiprocessing
 from pathlib import Path
 import resource
 
@@ -77,6 +78,19 @@ def frozen_suite(n, limit, empty_trials, seed, validation):
     return puzzles(n, limit=limit, empty_trials=empty_trials, seed=seed, validation=validation)
 
 
+def run_case(entry, *, n, matrix, unary, chains, sweeps, case_dir):
+    i, case = entry
+    item = case_dir / f"case_{i:04d}.json"
+    if item.exists():
+        row = json.loads(item.read_text())
+        if row["clues"] != case["clues"] or row["seed"] != case["seed"]:
+            raise ValueError(f"cached case differs: {item}")
+    else:
+        row = evaluate_case(n, case, matrix, unary, chains, sweeps)
+        _atomic_json(row, item)
+    return row
+
+
 def evaluate(args, n, checkpoints, folder, validation):
     """先保存题单再加载权重。相同题目、预算、权重才能复用逐题结果。"""
     folder.mkdir(parents=True, exist_ok=True)
@@ -109,20 +123,26 @@ def evaluate(args, n, checkpoints, folder, validation):
         else:
             _atomic_json(protocol, header)
         energy = model.energy(n)
-        matrix = energy.to_qubo().quadratic
-        records = []
-        for i, case in enumerate(cases):
-            item = case_dir / f"case_{i:04d}.json"
-            if item.exists():
-                row = json.loads(item.read_text())
-                if row["clues"] != case["clues"] or row["seed"] != case["seed"]:
-                    raise ValueError(f"cached case differs: {item}")
-            else:
-                row = evaluate_case(n, case, matrix, energy.unary, args.eval_chains, args.sweeps)
-                _atomic_json(row, item)
-            records.append(row)
-            if (i + 1) % 20 == 0:
-                print(f"N={n} step={step} {i + 1}/{len(cases)}", flush=True)
+        solve = partial(
+            run_case,
+            n=n,
+            matrix=energy.to_qubo().quadratic,
+            unary=energy.unary,
+            chains=args.eval_chains,
+            sweeps=args.sweeps,
+            case_dir=case_dir,
+        )
+        # 每题有独立种子。并行只改变执行顺序，map 按原题单顺序返回。
+        if args.workers > 1:
+            sweep_kernel()
+            with multiprocessing.Pool(min(args.workers, len(cases))) as pool:
+                records = pool.map(solve, enumerate(cases))
+        else:
+            records = []
+            for i, case in enumerate(cases):
+                records.append(solve((i, case)))
+                if (i + 1) % 20 == 0:
+                    print(f"N={n} step={step} {i + 1}/{len(cases)}", flush=True)
         report = dict(
             n=n,
             step=step,
@@ -319,6 +339,7 @@ def main():
         sub.add_argument("--puzzle-seed", type=int, default=20261217)
         sub.add_argument("--eval-chains", type=int, default=20)
         sub.add_argument("--sweeps", type=int, default=100)
+        sub.add_argument("--workers", type=int, default=1, help="parallel evaluation processes")
     args = parser.parse_args()
     torch.set_num_threads(1)
     if args.action == "study":

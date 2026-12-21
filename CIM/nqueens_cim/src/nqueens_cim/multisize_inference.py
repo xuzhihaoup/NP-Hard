@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from itertools import combinations
 import time
 
@@ -107,8 +108,17 @@ def condition(matrix, unary, clues):
     return free, matrix[np.ix_(free, free)], bias, float(offset)
 
 
-def anneal(matrix, unary, clues, seed, *, chains=20, sweeps=100):
-    """同一轮内逐格重采样。各温度从当前状态继续，独立保存每条链的历史最优。"""
+def anneal(
+    matrix,
+    unary,
+    clues,
+    seed,
+    *,
+    chains=20,
+    sweeps=100,
+    on_best: Callable[[np.ndarray, np.ndarray], None] | None = None,
+):
+    """每个 sweep 后可记录自由位下标及各链历史最优棋盘，降温仍从当前状态继续。"""
     if chains < 1 or sweeps < 1:
         raise ValueError("chains and sweeps must be positive")
     free, coupling, bias, offset = condition(matrix, unary, clues)
@@ -127,6 +137,8 @@ def anneal(matrix, unary, clues, seed, *, chains=20, sweeps=100):
             improved = current < scores - 1e-12
             scores[improved] = current[improved]
             best[improved] = states[improved]
+            if on_best is not None:
+                on_best(free.copy(), best.copy())
     boards = np.ones((chains, len(unary)), dtype=np.int8)
     boards[:, free] = best
     energies = boards @ unary + 0.5 * ((boards @ matrix) * boards).sum(1)

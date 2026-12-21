@@ -10,6 +10,17 @@
 `NQUEENS_PYTHON` 指定 Python 解释器。需要 NumPy、PyTorch。系统有 cc 时会在
 临时目录编译 CPU 单点更新内核，缺少编译器时沿用 NumPy 实现。
 
+离散门控版通过 `--group G` 选择。G 组学习二值连接、共享正耦合强度和放置奖励比例。
+第 10～12 节记录了连续模型诊断、门控公式和 G 组实验结果。
+
+```bash
+bash scripts/run_multisize_gibbs.sh train --group G --seed 17 --output outputs/multi-G17 --wandb offline
+bash scripts/run_multisize_gibbs.sh select --run outputs/multi-G17 --output outputs/multi-G17/validation --workers 8
+bash scripts/run_multisize_gibbs.sh evaluate --checkpoint outputs/multi-G17/validation/best.pt --output outputs/multi-G17/test --sizes 8 12 16 20 30 --workers 8
+```
+
+`--workers` 控制评估时并行处理的题数，默认 1。各题独立使用题单中的随机种子。
+
 ### 单次主方案训练、选步与测试
 
 ```bash

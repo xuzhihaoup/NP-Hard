@@ -99,9 +99,9 @@ def test_joint_resume_and_checkpoints(tmp_path, group):
 
 
 def test_gate_is_hard_with_sigmoid_derivative():
-    logits = torch.tensor([-2., 0., .3, 3.], dtype=torch.float64, requires_grad=True)
+    logits = torch.tensor([-2.0, 0.0, 0.3, 3.0], dtype=torch.float64, requires_grad=True)
     gate = binary_gate(logits)
-    assert gate.tolist() == [0., 0., 1., 1.]
+    assert gate.tolist() == [0.0, 0.0, 1.0, 1.0]
     gate.sum().backward()
     p = logits.detach().sigmoid()
     torch.testing.assert_close(logits.grad, p * (1 - p))
@@ -113,13 +113,13 @@ def test_gated_parameters_and_moment_gradients():
     k, b = model(4)
     assert torch.all(k == 0)
     # 关闭的门也要能从负相过多的共现中收到梯度。
-    bm_surrogate(k, b, -torch.ones_like(k), torch.zeros_like(b), .01).backward()
+    bm_surrogate(k, b, -torch.ones_like(k), torch.zeros_like(b), 0.01).backward()
     assert model.net[-1].bias.grad.item() < 0
     model.zero_grad()
     with torch.no_grad():
-        model.net[-1].bias.fill_(1.)
-        model.raw_ratio.fill_(.4)
-        model.raw_strength.fill_(.7)
+        model.net[-1].bias.fill_(1.0)
+        model.raw_ratio.fill_(0.4)
+        model.raw_strength.fill_(0.7)
     a, rho = model.gate_parameters()
     for n in (4, 8, 16):
         k, b = model(n)
@@ -127,11 +127,11 @@ def test_gated_parameters_and_moment_gradients():
         assert 0 < -b[0] < a
         np.testing.assert_array_equal(model.energy(n).pair_costs, k.detach().numpy())
     k, b = model(4)
-    loss = bm_surrogate(k, b, torch.ones_like(k), torch.ones_like(b), .01)
+    loss = bm_surrogate(k, b, torch.ones_like(k), torch.ones_like(b), 0.01)
     loss.backward()
-    expected = model.raw_strength.sigmoid() * (len(k) / len(b) - rho + .01)
+    expected = model.raw_strength.sigmoid() * (len(k) / len(b) - rho + 0.01)
     torch.testing.assert_close(model.raw_strength.grad, expected)
-    torch.testing.assert_close(model.raw_ratio.grad, -a * rho * (1-rho))
+    torch.testing.assert_close(model.raw_ratio.grad, -a * rho * (1 - rho))
 
 
 def test_heldout_clues_and_annealing():
