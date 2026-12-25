@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import torch
 
-from structures import OUT, TASKS, batches
+from structures import OUT, TASKS, Structure, batches
 from signed_train import (
     SignedBM,
     Batch,
@@ -27,7 +27,7 @@ STEPS = 1200
 class SizeBatch(Batch):
     """Share one forward and Gibbs call by packing disjoint graphs of a common size."""
 
-    def __init__(self, n, examples, chains, seed, shuffle=False):
+    def __init__(self, n, examples, chains, seed, shuffle=False, *, scoped=False):
         self.n = n
         self.d = 2
         width = examples[0][0].n
@@ -53,10 +53,13 @@ class SizeBatch(Batch):
         self.pos_b = torch.zeros(2, dtype=torch.double)
         self.pos_k = torch.zeros((self.nt, 2, 2), dtype=torch.double)
         graphs = []
+        positive_rates = []
         start = 0
         for j, (s, y) in enumerate(examples):
             if shuffle:
                 y = y[:, control.permutation(width)]
+            if scoped:
+                positive_rates.append(y.mean(0))
             ids = lookup[start + s.group].numpy()
             start += len(s.features if s.counts is None else s.counts)
             e = np.column_stack((s.pairs, ids))
@@ -68,7 +71,73 @@ class SizeBatch(Batch):
             graphs.append(e)
         self.graph = Graph(width * len(examples), np.vstack(graphs))
         self.sampler = Sampler(self.graph)
+        if scoped:
+            self.positive_rates = torch.from_numpy(np.concatenate(positive_rates))
+            self.inp = ScopeInput.pack(
+                [s for s, _ in examples],
+                self.inputs,
+                self.inp[1] if isinstance(self.inp, tuple) else None,
+            )
         # Batch.step divides by self.graph.n, hence equal instance and per-bit weight.
+
+    def step(self, model, hard, sweeps):
+        if not isinstance(self.inp, ScopeInput):
+            return super().step(model, hard, sweeps)
+        # A single-site potential now varies by node. Its sufficient statistic
+        # is the per-node activation frequency, not the pooled bit count.
+        b, k = model(2, self.inp, hard)
+        self.x, _, _ = self.sampler.run(
+            b.detach().numpy(),
+            k.detach().numpy(),
+            self.x,
+            np.ones(sweeps),
+            self.rng.integers(2**63),
+        )
+        db = self.positive_rates - torch.from_numpy(self.x.mean(0))
+        dk = self.pos_k - moments(self.graph, self.x, 2, self.nt)
+        proxy = (db @ (b[:, 1] - b[:, 0]) + (dk * k).sum()) / self.graph.n
+        return proxy, dict(size=self.n, proxy=proxy.item())
+
+
+@dataclass(frozen=True)
+class ScopeInput:
+    """Compress identical incident feature histograms within a single observation."""
+
+    tokens: torch.Tensor
+    counts: torch.Tensor | None
+    incident: torch.Tensor
+    repeats: torch.Tensor | None
+    arity: int
+
+    @classmethod
+    def pack(cls, graphs: list[Structure], tokens, counts):
+        first = graphs[0]
+        if counts is None:
+            # One observation on all variables. Count the features of pairs
+            # touching each endpoint, with no decision about which gates fire.
+            hist = []
+            for s in graphs:
+                if s.counts is not None or not torch.equal(s.features, tokens):
+                    raise ValueError("incompatible single-scope features")
+                h = np.zeros((s.n, len(tokens)), dtype=np.float64)
+                for endpoint in s.pairs.T:
+                    np.add.at(h, (endpoint, s.group), 1)
+                hist.append(h)
+            return cls(tokens, None, torch.from_numpy(np.vstack(hist)), None, first.n)
+        # An incidence row with m members among n variables. For endpoint u
+        # there are m-u other members. Include nonmembers and all three tokens.
+        m, n = first.arity, first.n
+        if m is None or any(
+            s.arity != m or s.n != n or s.memberships is None for s in graphs
+        ):
+            raise ValueError("incompatible incidence scopes")
+        hist = tokens.new_zeros((2, 3))
+        for u in (0, 1):
+            if u == 0 and n == m:
+                continue
+            hist[u, u] = n - 1 - (m - u)
+            hist[u, u + 1] = m - u
+        return cls(tokens, counts, hist, torch.cat([s.memberships for s in graphs]), m)
 
 
 class GatedTable(SignedBM):
@@ -153,6 +222,55 @@ class AnnealedGate(CenteredGate):
         return torch.nn.functional.pad(g[:, None], (3, 0)).reshape(-1, 2, 2)
 
 
+class ScopeGate(AnnealedGate):
+    """Count each scope's linear contribution in units per variable.
+
+    The quadratic term still sums all pair observations. For a scope of
+    arity m the linear scale is m / binom(m, 2). Round after aggregation.
+    """
+
+    def incident_weights(self, inp, gates):
+        return inp.incident @ gates
+
+    def forward(self, d, inp, hard):
+        if d != 2 or not isinstance(inp, ScopeInput):
+            raise ValueError("expected a binary model with ScopeInput")
+        g = self.gates(inp.tokens, hard)[:, 1, 1]
+        # 先按结构内的变量身份汇总相邻门值。s 个成员对应 s(s-1)/2
+        # 个无序对，按二者之比换算偏置，耦合强度本身保持不变。
+        degree = self.incident_weights(inp, g)
+        raw = self.m * self.shift.tanh()
+        field = raw * (degree * (2.0 / (inp.arity - 1)))
+        # 一次结构观测产生一个单点代价。先做平滑/整数映射，再累加
+        # 各次观测。直接对每条边取整后相加会把误差放大到节点度数倍。
+        field = field.round() if hard else soft_integer(field, self.temperature.item())
+        if inp.repeats is not None:
+            field = inp.repeats @ field
+        weights = g if inp.counts is None else inp.counts @ g
+        b = self.bias_codes(2, hard) + torch.stack((field * 0, field), dim=1)
+        k = torch.nn.functional.pad(weights[:, None], (3, 0)).reshape(-1, 2, 2)
+        return self.unit() * b, self.unit() * self.m * k
+
+
+class RoleGate(ScopeGate):
+    """Tie unary fields within each input role, retaining pair-specific gates."""
+
+    def incident_weights(self, inp, gates):
+        if inp.repeats is not None:
+            # Incidence observations already store one histogram per role.
+            return inp.incident @ gates
+        # A single scope without membership flags has one unary role. Average
+        # within each graph separately, even when the sampler packs graphs.
+        hist = inp.incident.reshape(-1, inp.arity, len(gates)).mean(dim=1)
+        return (hist @ gates).repeat_interleave(inp.arity)
+
+
+def structure_input(model, s):
+    if isinstance(model, ScopeGate):
+        return ScopeInput.pack([s], s.features, s.counts)
+    return s.features if s.counts is None else (s.features, s.counts)
+
+
 class Pool(torch.nn.Module):
     """Sum each MLP response once per observation without selecting any category."""
 
@@ -169,6 +287,10 @@ class Pool(torch.nn.Module):
 
 
 def make_model(variant):
+    if variant == "role-pool":
+        return RoleGate()
+    if variant == "scope-pool":
+        return ScopeGate()
     variant = variant.removesuffix("-pool")
     if variant == "strict":
         return SignedBM("queens", 8)
@@ -249,7 +371,8 @@ def fit(
     schedule=None,
 ):
     stable = variant == "stable-pool"
-    smooth = variant in ("continuous-pool", "annealed-pool", "continuation-pool")
+    continuation = variant in ("continuation-pool", "scope-pool", "role-pool")
+    smooth = continuation or variant in ("continuous-pool", "annealed-pool")
     default = Schedule(lr=0.002) if stable or smooth else Schedule()
     if schedule is None:
         schedule = default
@@ -286,7 +409,14 @@ def fit(
     torch.manual_seed(seed)
     net = make_model(variant)
     groups = [
-        SizeBatch(n, items, schedule.chains, pcd_seed, shuffle)
+        SizeBatch(
+            n,
+            items,
+            schedule.chains,
+            pcd_seed,
+            shuffle,
+            scoped=isinstance(net, ScopeGate),
+        )
         for n, items in batches(task, seed, variant.endswith("-pool"))
     ]
     empirical = stable or smooth or variant == "empirical-pool"
@@ -302,7 +432,7 @@ def fit(
     for step in range(1, STEPS + 1):
         if isinstance(net, AnnealedGate):
             # Reuse the original 1000 + 200 schedule for continuation.
-            length = STEPS - WARMUP if variant == "continuation-pool" else STEPS
+            length = STEPS - WARMUP if continuation else STEPS
             net.temperature.fill_(min(1.0, (STEPS + 1 - step) / length))
         if not smooth and step == WARMUP + 1:
             # Same largest-training-size, largest-gap rule as SignedBM.calibrate().
@@ -311,7 +441,7 @@ def fit(
                 net.cuts = cut(
                     scores.numpy() if variant == "full" else scores[:, 1, 1].numpy()
                 )
-        if step == WARMUP + 1 and (not smooth or variant == "continuation-pool"):
+        if step == WARMUP + 1 and (not smooth or continuation):
             for p in opt.param_groups:
                 p["lr"] = schedule.lr / 10
         hard = not smooth and step > WARMUP
@@ -349,6 +479,9 @@ def fit(
                     )
                 if isinstance(net, AnnealedGate):
                     history[-1]["temperature"] = net.temperature.item()
+                if isinstance(net, ScopeGate):
+                    history[-1].pop("coefficient")
+                    history[-1]["raw_shift"] = (net.m * net.shift.tanh()).item()
             (dest / "history.json").write_text(json.dumps(history, indent=1))
         if step == STEPS or (step == WARMUP and not smooth):
             checkpoint = dict(

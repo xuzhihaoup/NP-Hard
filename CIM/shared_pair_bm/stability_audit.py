@@ -14,6 +14,7 @@ from experiment import truth, infer, expand, kernel, load, is_valid_board, queen
 from holdout import puzzles, paired, regular, paired_trials
 from data import states
 from seed29_audit import audit, direction_scores
+from fit import ScopeGate
 
 PANEL = "independent"
 SALT = 20261228
@@ -175,7 +176,11 @@ def shuffle_checks(variant_name=VARIANT):
                 scores=model.gates(tokens, False)[:, 1, 1].tolist(),
                 gates=model.gates(tokens, True)[:, 1, 1].tolist(),
                 threshold=model.cuts,
-                a=model.coefficient(True).item(),
+                **(
+                    dict(raw_shift=(model.m * model.shift.tanh()).item())
+                    if isinstance(model, ScopeGate)
+                    else dict(a=model.coefficient(True).item())
+                ),
                 b=model.bias_codes(2, True).diff().item(),
                 cases=cases,
             )

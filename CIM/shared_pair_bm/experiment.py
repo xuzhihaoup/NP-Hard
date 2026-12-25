@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 import torch
-from fit import load, Pool
+from fit import load, Pool, structure_input
 from structures import TASKS, SEEDS, OUT, ROOT, TRIPLES, board, incidence
 
 sys.path.insert(0, str(ROOT / "graph_bm"))
@@ -20,11 +20,7 @@ from nqueens_cim.problem import is_valid_board, attack_pair_mask
 @torch.no_grad()
 def expand(net, structure, hard=True):
     """Standard 2x2 table-to-bit reduction, including induced unary costs in every task."""
-    inp = (
-        structure.features
-        if structure.counts is None
-        else (structure.features, structure.counts)
-    )
+    inp = structure_input(net, structure)
     bias, tables = Pool(net)(2, inp, hard)
     divisor = net.unit().item()
     b = bias.numpy() / divisor
@@ -36,12 +32,13 @@ def expand(net, structure, hard=True):
     n = structure.n
     i, j = structure.pairs.T
     w = t[structure.group]
-    unary = np.full(n, b[1] - b[0])
+    b = np.broadcast_to(b, (n, 2))
+    unary = b[:, 1] - b[:, 0]
     np.add.at(unary, i, w[:, 1, 0] - w[:, 0, 0])
     np.add.at(unary, j, w[:, 0, 1] - w[:, 0, 0])
     pair = np.zeros((n, n))
     pair[i, j] = pair[j, i] = w[:, 1, 1] + w[:, 0, 0] - w[:, 1, 0] - w[:, 0, 1]
-    return n * b[0] + w[:, 0, 0].sum(), unary, pair
+    return b[:, 0].sum() + w[:, 0, 0].sum(), unary, pair
 
 
 def infer(energy, clues, seed, chains=20, per_stage=100):

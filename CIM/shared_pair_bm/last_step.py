@@ -10,7 +10,7 @@ import torch
 
 from stability_audit import PANEL, SEARCH, unique_queens, exact_checks, shuffle_checks
 from stability import positives, NEW, NEW_QUEENS
-from fit import STEPS, fit, load
+from fit import STEPS, ScopeGate, fit, load
 from structures import OUT, SEEDS, TASKS, board, incidence
 from experiment import expand, infer, is_valid_board, kernel, attack_pair_mask
 from holdout import paired_trials
@@ -65,20 +65,24 @@ def difference(net, graph):
     return soft, hard, err
 
 
-def board_audit(workers):
+def board_audit(workers, method=METHOD, additional=()):
     q = board(30)
     attack = attack_pair_mask(30)
     kernel()
-    for label, pairs, panel, base in [
+    panels = [
         ("cross", list(product(SEEDS, repeat=2)), "fresh", 4800000),
         ("replication", [(i, i) for i in NEW_QUEENS], PANEL, SEARCH),
         ("extra", [(i, i) for i in EXTRA_QUEENS], PANEL, SEARCH),
         ("confirm", [(i, i) for i in CONFIRM], PANEL, SEARCH),
-        ("baseline", [(29, 29)], "fresh", 4800000),
-    ]:
+    ]
+    if additional:
+        panels.append(("unseen", [(i, i) for i in additional], PANEL, SEARCH))
+    if method == METHOD:
+        panels.append(("baseline", [(29, 29)], "fresh", 4800000))
+    for label, pairs, panel, base in panels:
         with np.load(OUT / f"{panel}.npz") as data:
             clues = [data[f"q30_{j}"].tolist() for j in range(10)]
-        root = OUT / (BASELINE if label == "baseline" else METHOD)
+        root = OUT / (BASELINE if label == "baseline" else method)
         results = []
         models = []
         for i, j in pairs:
@@ -91,7 +95,11 @@ def board_audit(workers):
                     init=i,
                     pcd=j,
                     max_error=err,
-                    coefficient=net.coefficient(True).item(),
+                    **(
+                        dict(raw_shift=(net.m * net.shift.tanh()).item())
+                        if isinstance(net, ScopeGate)
+                        else dict(coefficient=net.coefficient(True).item())
+                    ),
                     b_range=[b.min(), b.max()],
                     training_b_range=[soft[1].min(), soft[1].max()],
                     wrong_pairs=int(np.count_nonzero(k != 8 * attack) // 2),
@@ -136,7 +144,7 @@ def board_audit(workers):
             },
             flush=True,
         )
-        (OUT / METHOD / f"queens-{label}.json").write_text(
+        (OUT / method / f"queens-{label}.json").write_text(
             json.dumps(results, indent=1)
         )
 

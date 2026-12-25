@@ -4,7 +4,7 @@ import json
 import torch
 import numpy as np
 from structures import OUT, SEEDS, TASKS, incidence, board
-from fit import load, Pool
+from fit import load, Pool, structure_input, ScopeGate
 from experiment import check_triples, condition, expand
 from nqueens_cim.problem import is_valid_board, attack_pair_mask
 from bit_bm import Polynomial
@@ -38,6 +38,8 @@ def audit_variant(name):
             "annealed-pool",
             "continuous-pool",
             "continuation-pool",
+            "scope-pool",
+            "role-pool",
         )
         else "holdout"
     )
@@ -75,11 +77,13 @@ def audit_variant(name):
                     with torch.no_grad():
                         unary, table = Pool(net)(
                             2,
-                            s.features if s.counts is None else (s.features, s.counts),
+                            structure_input(net, s),
                             True,
                         )
                     v = (
-                        unary.numpy()[y].sum()
+                        np.broadcast_to(unary.numpy(), (s.n, 2))[
+                            np.arange(s.n), y
+                        ].sum()
                         + table.numpy()[
                             s.group, y[s.pairs[:, 0]], y[s.pairs[:, 1]]
                         ].sum()
@@ -113,6 +117,9 @@ def audit_variant(name):
                     else 0,
                     exports=points,
                 )
+                if isinstance(net, ScopeGate):
+                    item.pop("coefficient")
+                    item["raw_shift"] = (net.m * net.shift.tanh()).item()
                 if task == "queens":
                     item["wrong_edges"] = {
                         n: int(

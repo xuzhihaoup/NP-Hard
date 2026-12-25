@@ -11,7 +11,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "outputs/v1"
 TRIPLES = ROOT / "triple_bm/outputs/v1"
-sys.path.insert(0, str(ROOT / "pure_bm"))
+# Keep this package's stability.py ahead of the legacy module of the same name.
+sys.path.insert(1, str(ROOT / "pure_bm"))
 from signed_train import geometry, enumerate_solutions  # noqa: E402
 
 TASKS = ("queens", "exact1", "nae")
@@ -25,6 +26,9 @@ class Structure:
     features: torch.Tensor
     group: np.ndarray
     counts: torch.Tensor | None = None
+    # Only needed when the unary readout uses the individual input scopes.
+    memberships: torch.Tensor | None = None
+    arity: int | None = None
 
 
 def board(n):
@@ -68,6 +72,10 @@ def incidence(n, rows, pool=False):
             tokens,
             g.ravel(),
             torch.tensor(cnt, dtype=torch.double),
+            torch.tensor(
+                np.column_stack((len(t) - degree, degree)), dtype=torch.double
+            ),
+            t.shape[1],
         )
     feat = torch.tensor(kinds, dtype=torch.double)
     return Structure(n, np.column_stack((i, j)), feat / (1 + feat), g.ravel())
