@@ -29,7 +29,18 @@ def compile_energy(poly, clues):
 
 
 def audit_variant(name):
-    inputs = "fresh" if name in ("empirical-pool", "stable-pool") else "holdout"
+    inputs = (
+        "fresh"
+        if name
+        in (
+            "empirical-pool",
+            "stable-pool",
+            "annealed-pool",
+            "continuous-pool",
+            "continuation-pool",
+        )
+        else "holdout"
+    )
     metric = "fresh" if inputs == "fresh" else "paired"
     path = OUT / name
     rows = json.loads((path / f"{metric}.json").read_text())

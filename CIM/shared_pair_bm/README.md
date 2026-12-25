@@ -2,7 +2,9 @@
 
 2026-12-25 · [比较口径](PROTOCOL.md) · [结构表示](structures.py) · [模型与训练](fit.py) · [推理及枚举](experiment.py) · [各组逐种子结果](outputs/v1/summary.csv)
 
-> **更新**　[种子 29 的修复和完整对照](STABILITY.md)采用 `stable-pool`。30 皇后原题从 0/10 恢复至 10/10，另测 100 道不同题面为 100/100。三元组任务在打乱正样本后仍可取得较高命中，详见新报告第 4 节。运行 `bash reproduce_stable.sh` 复现。下文记录修复前的实验。
+> **当前主实验**　[只使用末步权重的训练与复测](LAST_STEP.md)采用 `continuation-pool`。移除快照投票、最大间隔阈值校准与直通估计。30 皇后整数能量 49/49 组全解，连续能量 48/49 组全解。运行 `bash reproduce_last_step.sh` 复现。
+
+> **历史实验**　[种子 29 的修复和完整对照](STABILITY.md)采用 `stable-pool`。30 皇后原题从 0/10 恢复至 10/10，另测 100 道不同题面为 100/100。三元组任务在打乱正样本后仍可取得较高命中，详见新报告第 4 节。运行 `bash reproduce_stable.sh` 复现。下文记录修复前的实验。
 
 ## 1. 论文要检验的命题
 

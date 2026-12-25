@@ -1,10 +1,13 @@
 """Unit checks for structural inputs, energy aggregation, PCD statistics and inference."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import numpy as np
 import torch
 from structures import incidence, board
-from fit import make_model, SizeBatch, Pool, HardSnapshots
+from fit import fit, load, make_model, SizeBatch, Pool, HardSnapshots, soft_integer
 from experiment import expand, check_triples, infer
 from signed_train import SignedBM
 
@@ -34,6 +37,64 @@ class SharedTests(unittest.TestCase):
                 expand(old, board(6), hard), expand(net, board(6), hard), strict=True
             ):
                 np.testing.assert_allclose(a, b)
+
+    def test_soft_integer_limits_and_gradient(self):
+        x = torch.tensor(
+            [-3.9, -2.0, -0.65, 0.0, 0.3, 1.0, 2.8],
+            dtype=torch.double,
+            requires_grad=True,
+        )
+        torch.testing.assert_close(soft_integer(x, 1), x)
+        torch.testing.assert_close(soft_integer(x, 1 / 1200), x.round())
+        torch.autograd.gradcheck(lambda z: soft_integer(z, 0.4), (x,))
+        for tau in (0.0, 1.1):
+            with self.assertRaises(ValueError):
+                soft_integer(x, tau)
+
+    def test_continuation_uses_only_final_weights(self):
+        # Exercise both phases without a full research run. These legacy
+        # operations must not be called, even for training diagnostics.
+        with (
+            TemporaryDirectory() as tmp,
+            patch("fit.STEPS", 6),
+            patch("fit.WARMUP", 2),
+            patch("fit.HardSnapshots", side_effect=AssertionError),
+            patch("fit.cut", side_effect=AssertionError),
+            patch("fit.ste", side_effect=AssertionError),
+            patch("signed_train.ste", side_effect=AssertionError),
+        ):
+            dest = Path(tmp)
+            fit("queens", 29, "continuation-pool", dest=dest)
+            self.assertEqual(sorted(x.name for x in dest.glob("*.pt")), ["model.pt"])
+            self.assertFalse((dest / "selection.json").exists())
+            ck = torch.load(dest / "model.pt", weights_only=True)
+            self.assertEqual(ck["step"], 6)
+            self.assertIsNone(ck["threshold"])
+            self.assertNotIn("mode_count", ck)
+            self.assertEqual(load(dest / "model.pt").temperature.item(), 0.25)
+
+    def test_annealed_energy_and_gradients(self):
+        original = make_model("empirical-pool")
+        with torch.no_grad():
+            original.edge[-1].weight.normal_()
+            original.shift.fill_(-0.23)
+            original.unary_net[-1].weight.normal_()
+        net = make_model("annealed-pool")
+        net.load_state_dict(original.state_dict(), strict=False)
+        feat = board(6).features
+        for hard in (True, False):
+            torch.testing.assert_close(net(2, feat, hard), original(2, feat, hard))
+        net.temperature.fill_(0.4)
+
+        # Differentiate the actual energy. A straight-through derivative would
+        # generally disagree with the centered finite difference here.
+        def energy(x):
+            args = dict(net.named_parameters())
+            args["shift"] = x
+            b, k = torch.func.functional_call(net, args, (2, feat, False))
+            return b[1] + k[:, 1, 0].mean()
+
+        torch.autograd.gradcheck(energy, (net.shift,))
 
     def test_stable_identical_initialization_and_joint_snapshot(self):
         torch.manual_seed(17)

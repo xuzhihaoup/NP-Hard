@@ -138,12 +138,12 @@ def compare(workers):
             )
 
 
-def exact_checks():
+def exact_checks(root=ROOT, seeds=SEEDS + NEW):
     # Grade all small training graphs only after checkpoint selection.
-    for task, seeds in (("exact1", SEEDS + NEW), ("nae", SEEDS + NEW)):
+    for task in ("exact1", "nae"):
         result = {}
         for s in seeds:
-            m = load(ROOT / f"{task}-{s}" / "model.pt")
+            m = load(root / f"{task}-{s}" / "model.pt")
             with np.load(TRIPLES / f"seed-{s}" / "positives.npz") as ds:
                 rows = []
                 for j in range(128):
@@ -152,10 +152,10 @@ def exact_checks():
                     rows.append(truth(expand(m, incidence(n, t, True)), task, t))
             result[s] = rows
             print(task, s, sum(r["equal"] for r in rows), flush=True)
-        (ROOT / f"exact-training-{task}.json").write_text(json.dumps(result, indent=1))
+        (root / f"exact-training-{task}.json").write_text(json.dumps(result, indent=1))
 
 
-def shuffle_checks():
+def shuffle_checks(variant_name=VARIANT):
     """Expose what survives permutation of the positive variables."""
     rows = []
     graphs = []
@@ -164,7 +164,7 @@ def shuffle_checks():
             t = z[f"t18_{j}"]
             graphs.append((incidence(18, t, True), t))
     for task, seed in product(("exact1", "nae"), SEEDS):
-        for variant in (VARIANT, VARIANT + "-shuffle"):
+        for variant in (variant_name, variant_name + "-shuffle"):
             model = load(OUT / variant / f"{task}-{seed}" / "model.pt")
             cases = [truth(expand(model, s), task, t) for s, t in graphs]
             tokens = graphs[0][0].features
@@ -186,10 +186,10 @@ def shuffle_checks():
                 seed,
                 [sum(x[k] for x in cases) for k in ("equal", "pure", "any")],
             )
-    (ROOT / "shuffle-check.json").write_text(json.dumps(rows, indent=1))
+    (OUT / variant_name / "shuffle-check.json").write_text(json.dumps(rows, indent=1))
 
 
-def unique_queens(workers):
+def unique_queens(workers, root=ROOT):
     """One frozen model, 100 distinct clue sets, and one search seed per puzzle."""
     used = {tuple(sorted(c)) for c in queen_inputs(30)}
     for panel in ("holdout", "fresh", PANEL):
@@ -206,7 +206,7 @@ def unique_queens(workers):
         cases.append(list(key))
     assert len(cases) == 100
     kernel()
-    energy = expand(load(ROOT / "queens-29/model.pt"), board(30))
+    energy = expand(load(root / "queens-29/model.pt"), board(30))
 
     def solve(case):
         j, clues = case
@@ -224,7 +224,7 @@ def unique_queens(workers):
     with ThreadPoolExecutor(workers) as pool:
         rows = list(pool.map(solve, enumerate(cases)))
     print({k: sum(r["valid"] for r in rows if len(r["clues"]) == k) for k in remaining})
-    (ROOT / "queens-29-distinct.json").write_text(json.dumps(rows, indent=1))
+    (root / "queens-29-distinct.json").write_text(json.dumps(rows, indent=1))
 
 
 if __name__ == "__main__":

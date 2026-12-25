@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import torch
 
-from structures import OUT, SEEDS, TASKS, batches
+from structures import OUT, TASKS, batches
 from signed_train import (
     SignedBM,
     Batch,
@@ -19,6 +19,9 @@ from signed_train import (
     cut,
     ste,
 )
+
+WARMUP = 1000
+STEPS = 1200
 
 
 class SizeBatch(Batch):
@@ -108,6 +111,48 @@ class CenteredGate(SignedBM):
         return unit * self.bias_codes(d, hard), unit * g[:, None, None] * table
 
 
+def soft_integer(value, temperature):
+    """Interpolate adjacent integer codes by tempering their odds.
+
+    At temperature 1 this is the identity. Below 1 the derivative at each
+    integer is zero. Avoid evaluating logit(0) even on a masked branch.
+    """
+    if not 0 < temperature <= 1:
+        raise ValueError("code temperature must be in (0, 1]")
+    if temperature == 1:
+        return value
+    lo = value.floor()
+    fraction = value - lo
+    interior = (fraction > 0) & (fraction < 1)
+    p = torch.where(interior, fraction, 0.5)
+    return lo + torch.where(
+        interior, (p.logit() / temperature).sigmoid(), fraction.detach()
+    )
+
+
+class AnnealedGate(CenteredGate):
+    """Temperature applies to the parameter codes, never to the PCD chains."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("temperature", torch.ones((), dtype=torch.double))
+
+    def bias_codes(self, d, hard):
+        b = super().bias_codes(d, False)
+        return b.round() if hard else soft_integer(b, self.temperature.item())
+
+    def coefficient(self, hard):
+        a = super().coefficient(False)
+        return a.round() if hard else soft_integer(a, self.temperature.item())
+
+    def gates(self, inp, hard):
+        # Only integer export uses the sign. Training differentiates sigmoid
+        # at the current temperature, with no straight-through estimator.
+        z = self.edge(inp).flatten()
+        g = (z > 0).to(z) if hard else (z / self.temperature.item()).sigmoid()
+        return torch.nn.functional.pad(g[:, None], (3, 0)).reshape(-1, 2, 2)
+
+
 class Pool(torch.nn.Module):
     """Sum each MLP response once per observation without selecting any category."""
 
@@ -131,7 +176,9 @@ def make_model(variant):
         return SignedBM("queens_full", 8)
     if variant == "table":
         return GatedTable()
-    if variant in ("centered", "empirical", "stable"):
+    if variant in ("annealed", "continuation"):
+        return AnnealedGate()
+    if variant in ("centered", "empirical", "stable", "continuous"):
         return CenteredGate()
     if variant in ("sparse", "spin", "spin-sparse"):
         # Initialization-only controls. No task-specific parameters or fixed gates.
@@ -202,7 +249,8 @@ def fit(
     schedule=None,
 ):
     stable = variant == "stable-pool"
-    default = Schedule(lr=0.002) if stable else Schedule()
+    smooth = variant in ("continuous-pool", "annealed-pool", "continuation-pool")
+    default = Schedule(lr=0.002) if stable or smooth else Schedule()
     if schedule is None:
         schedule = default
     if pcd_seed is None:
@@ -241,7 +289,8 @@ def fit(
         SizeBatch(n, items, schedule.chains, pcd_seed, shuffle)
         for n, items in batches(task, seed, variant.endswith("-pool"))
     ]
-    if stable or variant == "empirical-pool":
+    empirical = stable or smooth or variant == "empirical-pool"
+    if empirical:
         # A shared rule for initialization only. The center remains trainable.
         p0 = np.mean([float(g.pos_b[1]) / g.graph.n for g in groups])
         with torch.no_grad():
@@ -250,17 +299,22 @@ def fit(
     snapshots = HardSnapshots([g.inputs for g in groups]) if stable else None
     opt = torch.optim.Adam(net.parameters(), lr=schedule.lr, weight_decay=0)
     history = []
-    for step in range(1, 1201):
-        if step == 1001:
+    for step in range(1, STEPS + 1):
+        if isinstance(net, AnnealedGate):
+            # Reuse the original 1000 + 200 schedule for continuation.
+            length = STEPS - WARMUP if variant == "continuation-pool" else STEPS
+            net.temperature.fill_(min(1.0, (STEPS + 1 - step) / length))
+        if not smooth and step == WARMUP + 1:
             # Same largest-training-size, largest-gap rule as SignedBM.calibrate().
             with torch.no_grad():
                 scores = net.gates(groups[-1].inputs, False)
                 net.cuts = cut(
                     scores.numpy() if variant == "full" else scores[:, 1, 1].numpy()
                 )
+        if step == WARMUP + 1 and (not smooth or variant == "continuation-pool"):
             for p in opt.param_groups:
                 p["lr"] = schedule.lr / 10
-        hard = step > 1000
+        hard = not smooth and step > WARMUP
         opt.zero_grad(set_to_none=True)
         terms = [
             g.step(shared, hard, 50 if step == 1 else schedule.sweeps)[0]
@@ -277,7 +331,7 @@ def fit(
         opt.step()
         if hard and snapshots is not None:
             snapshots.observe(net, step)
-        if step == 1 or step % 50 == 0 or step == 1001:
+        if step in (1, WARMUP + 1, STEPS) or step % 50 == 0:
             with torch.no_grad():
                 history.append(
                     dict(
@@ -288,13 +342,15 @@ def fit(
                         proxy_before=proxy.item(),
                     )
                 )
-                if stable or variant == "empirical-pool":
+                if empirical:
                     history[-1].update(
                         initial_center=float(p0),
                         coefficient=float(net.coefficient(True)),
                     )
+                if isinstance(net, AnnealedGate):
+                    history[-1]["temperature"] = net.temperature.item()
             (dest / "history.json").write_text(json.dumps(history, indent=1))
-        if step in (1000, 1200):
+        if step == STEPS or (step == WARMUP and not smooth):
             checkpoint = dict(
                 model=net.state_dict(),
                 variant=variant,
@@ -322,14 +378,14 @@ def fit(
                 print(
                     dest.name, "selected step", chosen, "frequency", count, flush=True
                 )
-            torch.save(checkpoint, dest / ("model.pt" if hard else "soft.pt"))
+            torch.save(checkpoint, dest / ("model.pt" if step == STEPS else "soft.pt"))
     print(dest.name, "last step", history[-1], flush=True)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("task", choices=TASKS)
-    p.add_argument("--seed", type=int, choices=SEEDS, default=17)
+    p.add_argument("--seed", type=int, default=17)
     p.add_argument("--shuffle", action="store_true")
     p.add_argument("--variant", default="strict")
     fit(**vars(p.parse_args()))
