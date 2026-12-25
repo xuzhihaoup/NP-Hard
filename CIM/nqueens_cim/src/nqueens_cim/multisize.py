@@ -112,8 +112,10 @@ def moments(states: np.ndarray, pairs: np.ndarray) -> tuple[Tensor, Tensor]:
 
 
 def bm_surrogate(
-    k: Tensor, b: Tensor, pair_diff: Tensor, unary_diff: Tensor, l1: float, temperature: float = 1.0
+    k: Tensor, b: Tensor, pair_diff: Tensor, unary_diff: Tensor, l1: float = 0.0, temperature: float = 1.0
 ) -> Tensor:
-    """只沿 K、B 反传。每格平均 BM 梯度加每条无向边平均的 L1。"""
+    """默认只沿 K、B 反传两相矩差。非零 L1 仅用于复现旧的正则化对照。"""
     bm = (k @ pair_diff.detach() + b @ unary_diff.detach()) / (len(b) * temperature)
+    if l1 == 0:
+        return bm
     return bm + l1 * k.abs().mean()

@@ -10,13 +10,15 @@
 `NQUEENS_PYTHON` 指定 Python 解释器。需要 NumPy、PyTorch。系统有 cc 时会在
 临时目录编译 CPU 单点更新内核，缺少编译器时沿用 NumPy 实现。
 
-离散门控版通过 `--group G` 选择。G 组学习二值连接、共享正耦合强度和放置奖励比例。
-第 10～12 节记录了连续模型诊断、门控公式和 G 组实验结果。
+离散门控版通过 `--group G` 选择。G 组保留跨尺寸共享 MLP、二值门控、耦合强度和放置奖励比例，
+默认只用 BM 正负相矩差更新，L1 为 0。第 13 节记录无 L1 重训结果。
+历史目录 `outputs/multi-G17` 保存 L1 为 0.01 的旧实验，重训使用新目录。
 
 ```bash
-bash scripts/run_multisize_gibbs.sh train --group G --seed 17 --output outputs/multi-G17 --wandb offline
-bash scripts/run_multisize_gibbs.sh select --run outputs/multi-G17 --output outputs/multi-G17/validation --workers 8
-bash scripts/run_multisize_gibbs.sh evaluate --checkpoint outputs/multi-G17/validation/best.pt --output outputs/multi-G17/test --sizes 8 12 16 20 30 --workers 8
+out=outputs/replay-G17-no-l1
+bash scripts/run_multisize_gibbs.sh train --group G --seed 17 --output "$out"
+bash scripts/run_multisize_gibbs.sh select --run "$out" --output "$out/validation" --workers 8
+bash scripts/run_multisize_gibbs.sh evaluate --checkpoint "$out/validation/best.pt" --output "$out/test" --sizes 8 12 16 20 30 --workers 8
 ```
 
 `--workers` 控制评估时并行处理的题数，默认 1。各题独立使用题单中的随机种子。
@@ -30,7 +32,7 @@ bash scripts/run_multisize_gibbs.sh evaluate --checkpoint outputs/multi-A17/vali
 ```
 
 默认每步按 6、7、8、9 阶分别采集 15 × 2,000 个负样本，统一更新共享网络和偏置，
-共 200 步。默认 L1 为 0.01。训练曲线见 `metrics.json`，`model.pt` 是末步权重。
+共 200 步。A 组默认 L1 为 0.01，G、D 组默认关闭。训练曲线见 `metrics.json`，`model.pt` 是末步权重。
 训练中断后在原命令末尾加 `--resume`，会恢复 Adam、各尺寸链尾和随机数状态。
 用 `--limit 20` 可先执行 20 步。需要在线记录时，配置 W&B 登录后加
 `--wandb online`，项目为 `CIM-NP`，运行 ID 取输出目录名。默认只做本地记录。

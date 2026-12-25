@@ -59,7 +59,7 @@ def small_puzzles(solutions, count, limit, rng):
 
 
 def puzzles(n: int, *, limit=100, empty_trials=20, seed=20261217, validation=False):
-    if not 4 <= n <= 30 or limit < 1 or empty_trials < 0 or seed < 0:
+    if not 4 <= n <= 32 or limit < 1 or empty_trials < 0 or seed < 0:
         raise ValueError("invalid puzzle budget or size")
     if validation and n != 10:
         raise ValueError("validation uses N=10")

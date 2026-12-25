@@ -32,6 +32,9 @@ def test_shared_directions_and_ablation():
     assert geometry(8, "unbounded").features.max() == 7
     assert Config(group="B").sizes == (8,)
     assert Config(group="D").l1 == 0
+    assert Config(group="A").l1 == 0.01
+    assert Config(group="G").l1 == 0
+    assert Config(group="G", l1=0.01).l1 == 0.01  # 旧检查点仍记录原始系数
     small = model.energy(8).to_qubo().quadratic
     big = model.energy(16).to_qubo().quadratic
     assert small[0, 10] == pytest.approx(big[0, 5 * 16 + 10])
@@ -108,12 +111,13 @@ def test_gate_is_hard_with_sigmoid_derivative():
 
 
 def test_gated_parameters_and_moment_gradients():
-    model = Config(group="G").build_model()
+    config = Config(group="G")
+    model = config.build_model()
     assert sum(p.numel() for p in model.parameters()) == 1187
     k, b = model(4)
     assert torch.all(k == 0)
     # 关闭的门也要能从负相过多的共现中收到梯度。
-    bm_surrogate(k, b, -torch.ones_like(k), torch.zeros_like(b), 0.01).backward()
+    bm_surrogate(k, b, -torch.ones_like(k), torch.zeros_like(b), config.l1).backward()
     assert model.net[-1].bias.grad.item() < 0
     model.zero_grad()
     with torch.no_grad():
@@ -127,11 +131,37 @@ def test_gated_parameters_and_moment_gradients():
         assert 0 < -b[0] < a
         np.testing.assert_array_equal(model.energy(n).pair_costs, k.detach().numpy())
     k, b = model(4)
-    loss = bm_surrogate(k, b, torch.ones_like(k), torch.ones_like(b), 0.01)
+    loss = bm_surrogate(k, b, torch.ones_like(k), torch.ones_like(b), config.l1)
     loss.backward()
-    expected = model.raw_strength.sigmoid() * (len(k) / len(b) - rho + 0.01)
+    expected = model.raw_strength.sigmoid() * (len(k) / len(b) - rho)
     torch.testing.assert_close(model.raw_strength.grad, expected)
     torch.testing.assert_close(model.raw_ratio.grad, -a * rho * (1 - rho))
+
+
+def test_no_regularization_when_moments_match():
+    model = Config(group="G").build_model()
+    with torch.no_grad():
+        model.net[-1].bias.fill_(1.0)
+    k, b = model(8)
+    assert torch.all(k > 0)
+    loss = bm_surrogate(k, b, torch.zeros_like(k), torch.zeros_like(b))
+    loss.backward()
+    assert loss.item() == 0
+    for param in model.parameters():
+        assert torch.count_nonzero(param.grad) == 0
+
+
+def test_gated_cli_does_not_inherit_group_a_l1(monkeypatch, tmp_path):
+    import sys
+    from scripts import run_multisize_gibbs as cli
+
+    configs = []
+    monkeypatch.setattr(cli, "train_run", lambda cfg, *args, **kwargs: configs.append(cfg))
+    monkeypatch.setattr(sys, "argv", ["train.py", "train", "--group", "G", "--output", str(tmp_path)])
+    cli.main()
+    assert configs == [Config(group="G", l1=0.0)]
+    assert cli.study_l1("G", 0.1) == 0
+    assert cli.study_l1("A", 0.1) == 0.1
 
 
 def test_heldout_clues_and_annealing():

@@ -225,6 +225,11 @@ def test_run(args):
     return result
 
 
+def study_l1(group, tuned_weight):
+    """连续模型使用 A 组调参结果，D、G 组关闭正则化。"""
+    return 0.0 if group in ("D", "G") else tuned_weight
+
+
 def study(args):
     """先在验证集固定 L1，再按相同题单和预算运行多个种子。"""
     tuning = json.loads(args.tuning.read_text())
@@ -259,7 +264,11 @@ def study(args):
         for seed in (17, 29, 43):
             run = args.output / f"multisize-{group}-seed-{seed}"
             config = Config(
-                group=group, seed=seed, l1=weight, steps=args.steps, samples=args.samples
+                group=group,
+                seed=seed,
+                l1=study_l1(group, weight),
+                steps=args.steps,
+                samples=args.samples,
             )
             with locked(run):
                 train_run(config, run, wandb_mode=args.wandb, resume=(run / "latest.pt").exists())
@@ -294,7 +303,11 @@ def study_summary(scores, weight):
                 count: stats([r["sizes"][size]["by_clues"][count]["solve_rate"] for r in runs])
                 for count in table["by_clues"]
             }
-        summary[group] = dict(by_size=per_size, primary=stats([r["primary_score"] for r in runs]))
+        summary[group] = dict(
+            l1=study_l1(group, weight),
+            by_size=per_size,
+            primary=stats([r["primary_score"] for r in runs]),
+        )
         if "A" in scores and group != "A":
             summary[group]["primary_A_minus_group"] = stats(
                 [
@@ -312,6 +325,10 @@ def main():
     training.add_argument("--output", type=Path, required=True)
     defaults = Config()
     for key, value in asdict(defaults).items():
+        if key == "l1":
+            # 不把默认 A 组的 0.01 传给 G 组，交由 Config 按实际组别确定。
+            training.add_argument("--l1", type=float, default=None, help="G/D 默认 0，其他组默认 0.01")
+            continue
         training.add_argument("--" + key.replace("_", "-"), default=value, type=type(value))
     training.add_argument("--limit", type=int, help="maximum additional updates this invocation")
     training.add_argument("--resume", action="store_true")

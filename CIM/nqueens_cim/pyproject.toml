@@ -9,6 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+candidates = ["scipy>=1.10"]
 monitor = [
     "wandb>=0.28,<0.29",
 ]

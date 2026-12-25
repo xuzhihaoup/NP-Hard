@@ -22,7 +22,7 @@ class Config:
     seed: int = 17
     steps: int = 200
     lr: float = 0.003
-    l1: float = 0.01
+    l1: float | None = None
     chains: int = 15
     samples: int = 2000
     burn_in: int = 1000
@@ -36,6 +36,9 @@ class Config:
             raise ValueError("steps, chains, samples and save_every must be positive")
         if min(self.seed, self.burn_in, self.adaptation) < 0:
             raise ValueError("negative seed or warmup")
+        # G 组只用 BM 正负相。旧 checkpoint 显式保存的 L1 仍按原值读取。
+        if self.l1 is None:
+            object.__setattr__(self, "l1", 0.0 if self.group == "G" else 0.01)
         if not math.isfinite(self.lr) or self.lr <= 0 or not math.isfinite(self.l1) or self.l1 < 0:
             raise ValueError("invalid learning rate or L1 weight")
         if self.group == "D":
